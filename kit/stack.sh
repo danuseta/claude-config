@@ -41,9 +41,26 @@ if [ "$(uname -s)" = Linux ]; then
 		fi
 	}
 	SETSID=""; command -v setsid > /dev/null 2>&1 && SETSID=setsid
+	# The ticket whose live QA local run holds a slot, other than $1; nothing when the slots are free. Backends on one workspace
+	# share Redis db 0 and take each other's queue jobs, and every stack costs memory, so a dev stack waits for a QA run.
+	qa_slot_owner() {
+		local dir="${QA_LOCAL_DIR:-$HOME/qa-local}" f
+		for f in "$dir"/.run.lock*; do
+			[ -f "$f" ] || continue
+			node -e 'const l=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));try{process.kill(l.pid,0)}catch{process.exit(0)}if(l.key!==process.argv[2])console.log(l.key)' "$f" "$1" 2>/dev/null
+		done | head -1
+	}
 	case "$cmd" in
 		up)
 			KEY=$1; BE=$2; FE=$3; BP=$4; FP=$5; guard "$BP" "$FP"
+			if [ "$BE" != "-" ]; then
+				waited=0; limit=$(( ${QA_SLOT_WAIT_MIN:-45} * 60 ))
+				while owner=$(qa_slot_owner "$KEY") && [ -n "$owner" ]; do
+					[ $waited -ge $limit ] && { echo "REFUSED: the QA local run of $owner still holds the slot after ${QA_SLOT_WAIT_MIN:-45} min; run stack.sh up again later"; exit 3; }
+					[ $waited -eq 0 ] && echo "WAIT: the QA local run of $owner holds the slot; the stack starts when it ends"
+					sleep 30; waited=$((waited + 30))
+				done
+			fi
 			mkdir -p "$EVID/$KEY/logs"
 			if [ "$BE" != "-" ]; then
 				if [ -n "$(pid_on "$BP")" ]; then echo "UP $BP (already)"; else
