@@ -497,6 +497,9 @@ function installCleanup(ctx) {
 	for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 		process.on(sig, () => {
 			log(`${sig}: stopping`);
+			try {
+				if (ctx.progress) ctx.progress.stopped(sig);
+			} catch {}
 			cleanup(ctx);
 			process.exit(130);
 		});
