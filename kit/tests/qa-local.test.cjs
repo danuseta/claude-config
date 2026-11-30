@@ -185,3 +185,21 @@ test('two runs at a time by default, never two of one ticket; dead locks are tak
     assert.equal(run('QRD-3').status, 5, 'the old single lock of a live older run counts as slot 1');
   } finally { rmrf(home); }
 });
+
+test('a run stopped by a signal is written failed with the signal, so DOCK does not start it again; a finished run is left as it is', () => {
+  const progress = require(path.join(LOCAL, 'lib', 'progress.cjs'));
+  const dir = tmp('qa-local-stop');
+  try {
+    const p = progress.create(dir, { key: 'QRD-1', runId: 'r1', startedAt: new Date().toISOString(), tcs: [{ id: 'QRD-1-TC001', title: 't', ac: [1] }] });
+    p.step('tests', 'running');
+    p.testsStarted();
+    p.stopped('SIGTERM');
+    const prog = JSON.parse(fs.readFileSync(path.join(dir, 'progress.json'), 'utf8'));
+    assert.equal(prog.state, 'failed');
+    assert.equal(prog.error, 'Stopped by SIGTERM');
+    assert.ok(prog.finishedAt);
+    assert.deepEqual(prog.tcs.map((t) => t.state), ['pending']);
+    p.stopped('SIGINT');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'progress.json'), 'utf8')).error, 'Stopped by SIGTERM', 'only the first stop is written');
+  } finally { rmrf(dir); }
+});

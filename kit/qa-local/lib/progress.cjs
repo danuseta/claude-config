@@ -90,8 +90,19 @@ function create(runDir, { key, runId, startedAt, tcs, external, smoke = false })
 		state.finishedAt = new Date().toISOString();
 		save();
 	};
+	// A run stopped on purpose (a signal from the owner's Stop, or the session that started it): failed with a reason, so DOCK
+	// does not take it for a run the workspace killed and start it again.
+	const stopped = (signal) => {
+		if (state.state !== "running") return;
+		for (const t of state.tcs) if (t.state === "running") t.state = "pending";
+		for (const s of state.steps) if (s.state === "running") s.state = "failed";
+		state.state = "failed";
+		state.error = `Stopped by ${signal}`;
+		state.finishedAt = new Date().toISOString();
+		save();
+	};
 	save();
-	return { step, testsStarted, line, done, state };
+	return { step, testsStarted, line, done, stopped, state };
 }
 
 module.exports = { create };
