@@ -64,7 +64,7 @@ Users: local@test.com (QONFLO_PASS_FILE or ~/.qonflo-pass) and local2@test.com
 
 Exit codes: 0 LOLOS, 1 REVISION, 2 missing input or refused, 3 ESCALATED,
 4 ESCALATED because the stack, login or Playwright failed, 5 busy: a run of the same ticket or
-worktree is active, or QA_LOCAL_MAX_RUNS (default 2) runs are; wait and run it again.
+worktree is active, or QA_LOCAL_MAX_RUNS (default 1) runs are; wait and run it again.
 `;
 
 class UsageError extends Error {}
@@ -222,7 +222,9 @@ function alive(pid) {
 	}
 }
 
-const MAX_RUNS = Math.max(1, Math.min(4, Number(process.env.QA_LOCAL_MAX_RUNS) || 2));
+// One stack at a time by default: two backends on one workspace share Redis db 0 and take each other's BullMQ jobs, so an
+// agent run lands on the wrong backend (QRD-1652, 30 Nov). Preparing (writing test cases) still runs in parallel.
+const MAX_RUNS = Math.max(1, Math.min(4, Number(process.env.QA_LOCAL_MAX_RUNS) || 1));
 
 function readLock(file) {
 	try {

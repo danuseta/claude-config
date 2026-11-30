@@ -133,7 +133,7 @@ What it does:
 8. Stops exactly the process groups it started, also on Ctrl+C, SIGTERM or a crash, unless `--keep-stack` is given. It deletes the copied login states.
 9. Writes the run folder and prints the verdict prediction.
 
-At most `QA_LOCAL_MAX_RUNS` runs at a time (default 2, each in its own slot `.run.lock.<n>` with ports 50 apart). A run of a ticket that already has one, a run on a worktree another run is using, or one past the limit stops with exit 5; wait and run it again.
+At most `QA_LOCAL_MAX_RUNS` runs at a time (default 1, because backends on one workspace share Redis db 0 and take each other's queue jobs; each run has its own slot `.run.lock.<n>` with ports 50 apart). Sessions still prepare test cases in parallel and wait for the slot. A run of a ticket that already has one, a run on a worktree another run is using, or one past the limit stops with exit 5; wait and run it again.
 
 `--smoke` marks a trial run made while the specs are still being written: `progress.json` and `results.json` carry `smoke: true`, and DOCK takes no verdict and sends no fix from it.
 

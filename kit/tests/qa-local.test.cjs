@@ -161,14 +161,17 @@ test('qa-local judge: most failed TCs stopping on one locator are Blocked as set
   assert.equal(markSharedSetup([tc('A', stale), tc('B', stale)]), null, 'two failures are too few to call it setup');
 });
 
-test('two runs at a time by default, never two of one ticket; dead locks are taken over', () => {
+test('one run at a time by default, two with QA_LOCAL_MAX_RUNS=2; never two of one ticket; dead locks are taken over', () => {
   const home = tmp('qa-local-slots');
   try {
     const data = path.join(home, 'data');
     fs.mkdirSync(data, { recursive: true });
-    const run = (key, env = {}) => spawnSync(process.execPath, [path.join(LOCAL, 'lib', 'main.cjs'), key, '--triage-stop', 'LAINNYA', 'slot test'], { encoding: 'utf8', env: { ...process.env, QA_LOCAL_DIR: data, ...env }, timeout: 60000 });
+    const run = (key, env = {}) => spawnSync(process.execPath, [path.join(LOCAL, 'lib', 'main.cjs'), key, '--triage-stop', 'LAINNYA', 'slot test'], { encoding: 'utf8', env: { ...process.env, QA_LOCAL_DIR: data, QA_LOCAL_MAX_RUNS: '2', ...env }, timeout: 60000 });
     const hold = (name, key) => fs.writeFileSync(path.join(data, name), JSON.stringify({ pid: process.pid, key }));
     hold('.run.lock.1', 'QRD-1');
+    const single = run('QRD-2', { QA_LOCAL_MAX_RUNS: '' });
+    assert.equal(single.status, 5, 'by default a second ticket waits for the one slot');
+    assert.match(single.stderr, /1 runs are active \(QRD-1\); at most 1 at a time/);
     assert.equal(run('QRD-1').status, 5, 'the same ticket waits');
     assert.equal(run('QRD-2').status, 3, 'a second ticket gets slot 2');
     assert.ok(!fs.existsSync(path.join(data, '.run.lock.2')), 'slot 2 is released after the run');
