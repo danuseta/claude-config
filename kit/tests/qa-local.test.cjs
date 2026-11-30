@@ -161,14 +161,17 @@ test('qa-local judge: most failed TCs stopping on one locator are Blocked as set
   assert.equal(markSharedSetup([tc('A', stale), tc('B', stale)]), null, 'two failures are too few to call it setup');
 });
 
-test('two runs at a time by default, never two of one ticket; dead locks are taken over', () => {
+test('one run at a time by default, two with QA_LOCAL_MAX_RUNS=2; never two of one ticket; dead locks are taken over', () => {
   const home = tmp('qa-local-slots');
   try {
     const data = path.join(home, 'data');
     fs.mkdirSync(data, { recursive: true });
-    const run = (key, env = {}) => spawnSync(process.execPath, [path.join(LOCAL, 'lib', 'main.cjs'), key, '--triage-stop', 'LAINNYA', 'slot test'], { encoding: 'utf8', env: { ...process.env, QA_LOCAL_DIR: data, ...env }, timeout: 60000 });
+    const run = (key, env = {}) => spawnSync(process.execPath, [path.join(LOCAL, 'lib', 'main.cjs'), key, '--triage-stop', 'LAINNYA', 'slot test'], { encoding: 'utf8', env: { ...process.env, QA_LOCAL_DIR: data, QA_LOCAL_MAX_RUNS: '2', ...env }, timeout: 60000 });
     const hold = (name, key) => fs.writeFileSync(path.join(data, name), JSON.stringify({ pid: process.pid, key }));
     hold('.run.lock.1', 'QRD-1');
+    const single = run('QRD-2', { QA_LOCAL_MAX_RUNS: '' });
+    assert.equal(single.status, 5, 'by default a second ticket waits for the one slot');
+    assert.match(single.stderr, /1 runs are active \(QRD-1\); at most 1 at a time/);
     assert.equal(run('QRD-1').status, 5, 'the same ticket waits');
     assert.equal(run('QRD-2').status, 3, 'a second ticket gets slot 2');
     assert.ok(!fs.existsSync(path.join(data, '.run.lock.2')), 'slot 2 is released after the run');
@@ -184,4 +187,41 @@ test('two runs at a time by default, never two of one ticket; dead locks are tak
     hold('.run.lock.2', 'QRD-2');
     assert.equal(run('QRD-3').status, 5, 'the old single lock of a live older run counts as slot 1');
   } finally { rmrf(home); }
+});
+
+test('a run stopped by a signal is written failed with the signal, so DOCK does not start it again; a finished run is left as it is', () => {
+  const progress = require(path.join(LOCAL, 'lib', 'progress.cjs'));
+  const dir = tmp('qa-local-stop');
+  try {
+    const p = progress.create(dir, { key: 'QRD-1', runId: 'r1', startedAt: new Date().toISOString(), tcs: [{ id: 'QRD-1-TC001', title: 't', ac: [1] }] });
+    p.step('tests', 'running');
+    p.testsStarted();
+    p.stopped('SIGTERM');
+    const prog = JSON.parse(fs.readFileSync(path.join(dir, 'progress.json'), 'utf8'));
+    assert.equal(prog.state, 'failed');
+    assert.equal(prog.error, 'Stopped by SIGTERM');
+    assert.ok(prog.finishedAt);
+    assert.deepEqual(prog.tcs.map((t) => t.state), ['pending']);
+    p.stopped('SIGINT');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'progress.json'), 'utf8')).error, 'Stopped by SIGTERM', 'only the first stop is written');
+  } finally { rmrf(dir); }
+});
+
+test('the QA stack names MongoDB and Redis from the backend .env and tells a dead one from a live one', async () => {
+  const stack = require(path.join(LOCAL, 'lib', 'stack.cjs'));
+  const net = require('net');
+  const dir = tmp('qa-local-svc');
+  try {
+    fs.writeFileSync(path.join(dir, '.env'), 'MONGO_CONN_STRING=mongodb://u:p@localhost:27018/qonflo?authSource=admin\nREDIS_HOST=127.0.0.1\nREDIS_PORT=6380\n');
+    assert.deepEqual(stack.serviceTargets(dir), [{ name: 'MongoDB', host: 'localhost', port: 27018 }, { name: 'Redis', host: '127.0.0.1', port: 6380 }]);
+    fs.writeFileSync(path.join(dir, '.env'), 'MONGO_CONN_STRING=mongodb://mongo/qonflo\nREDIS_URL=redis://redis\n');
+    assert.deepEqual(stack.serviceTargets(dir), [{ name: 'MongoDB', host: 'mongo', port: 27017 }, { name: 'Redis', host: 'redis', port: 6379 }]);
+    const server = net.createServer().listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const { port } = server.address();
+    assert.equal(await stack.reachable('127.0.0.1', port), true);
+    server.close();
+    await new Promise((r) => server.once('close', r));
+    assert.equal(await stack.reachable('127.0.0.1', port, 1000), false);
+  } finally { rmrf(dir); }
 });

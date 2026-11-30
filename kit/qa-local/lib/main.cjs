@@ -64,7 +64,7 @@ Users: local@test.com (QONFLO_PASS_FILE or ~/.qonflo-pass) and local2@test.com
 
 Exit codes: 0 LOLOS, 1 REVISION, 2 missing input or refused, 3 ESCALATED,
 4 ESCALATED because the stack, login or Playwright failed, 5 busy: a run of the same ticket or
-worktree is active, or QA_LOCAL_MAX_RUNS (default 2) runs are; wait and run it again.
+worktree is active, or QA_LOCAL_MAX_RUNS (default 1) runs are; wait and run it again.
 `;
 
 class UsageError extends Error {}
@@ -222,7 +222,9 @@ function alive(pid) {
 	}
 }
 
-const MAX_RUNS = Math.max(1, Math.min(4, Number(process.env.QA_LOCAL_MAX_RUNS) || 2));
+// One stack at a time by default: two backends on one workspace share Redis db 0 and take each other's BullMQ jobs, so an
+// agent run lands on the wrong backend (QRD-1652, 30 Nov). Preparing (writing test cases) still runs in parallel.
+const MAX_RUNS = Math.max(1, Math.min(4, Number(process.env.QA_LOCAL_MAX_RUNS) || 1));
 
 function readLock(file) {
 	try {
@@ -389,8 +391,16 @@ async function bootStack(ctx, dirs, guard) {
 	const fePort = await stack.freePort(Math.max(5300, Number(bases.fe) || 5300) + offset, guard, [bePort]);
 	for (const p of [bePort, fePort]) if (guard.has(String(p))) throw new Error(`refused protected port ${p}`);
 	log(`ports: backend ${bePort}, frontend ${fePort}`);
+	// A dead MongoDB or Redis sidecar turns every test case into Blocked; say so before the stack starts.
+	for (const t of stack.serviceTargets(dirs.be.dir)) {
+		if (!(await stack.reachable(t.host, t.port))) throw new Error(`${t.name} at ${t.host}:${t.port} does not answer; start it (the workspace sidecar) and run again`);
+	}
+	// QA local predicts QA UAT, and UAT runs the real model, so the backend runs without the kit's AI stub here.
+	// QA_LOCAL_AI_STUB=1 brings the stub back (no model calls, agent runs never happen).
 	const preload = path.join(KIT, "ai-preload.cjs");
-	const beArgs = fs.existsSync(preload) ? ["tsx", "--require", preload, "src/core/app.ts"] : ["tsx", "src/core/app.ts"];
+	const stubbed = process.env.QA_LOCAL_AI_STUB === "1" && fs.existsSync(preload);
+	const beArgs = stubbed ? ["tsx", "--require", preload, "src/core/app.ts"] : ["tsx", "src/core/app.ts"];
+	log(stubbed ? "backend AI: kit stub (QA_LOCAL_AI_STUB=1)" : "backend AI: real model, as on UAT");
 	const be = stack.start({ name: "be", cwd: dirs.be.dir, args: beArgs, env: stack.backendEnv(dirs.be.dir, bePort), log: path.join(ctx.runDir, "logs", "be.log"), port: bePort, marker: "tsx" });
 	ctx.started.push(be);
 	stack.record(ctx.runDir, ctx.started);
@@ -497,6 +507,9 @@ function installCleanup(ctx) {
 	for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 		process.on(sig, () => {
 			log(`${sig}: stopping`);
+			try {
+				if (ctx.progress) ctx.progress.stopped(sig);
+			} catch {}
 			cleanup(ctx);
 			process.exit(130);
 		});

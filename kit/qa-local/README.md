@@ -127,13 +127,13 @@ What it does:
 2. Picks the worktrees: the flags; otherwise `~/projects/wt-<number>*-be` and `-fe` when exactly one folder matches each; otherwise the main clones as they are, without switching branches. When several worktrees match, it warns and uses the main clone, so pass `--be` and `--fe`.
 3. Refuses to start a backend whose `.env` points MongoDB or Redis away from this machine.
 4. Picks the first free backend port from 3200 and frontend port from 5300, skipping the protected ports 3000, 3001, 5173, 5174, 5000, 3100, 13337, 13339, 8099, 27017, 6379, 1055.
-5. Starts the backend (`tsx --require ~/.claude/kit/ai-preload.cjs src/core/app.ts`, `PORT=<be>`) and the frontend (`vite --config ~/.claude/kit/vite.wt.config.mjs --port <fe> --strictPort`, `VITE_QONFLO_API_URL=http://localhost:<be>`), the same commands as `~/.claude/kit/stack.sh up`. Each runs detached in its own process group with its log in the run folder.
+5. Checks that the MongoDB and Redis the backend `.env` names answer, then starts the backend (`tsx src/core/app.ts`, `PORT=<be>`, with the real model as on UAT; `QA_LOCAL_AI_STUB=1` adds `--require ~/.claude/kit/ai-preload.cjs` for the stub) and the frontend (`vite --config ~/.claude/kit/vite.wt.config.mjs --port <fe> --strictPort`, `VITE_QONFLO_API_URL=http://localhost:<be>`), the same commands as `~/.claude/kit/stack.sh up`. Each runs detached in its own process group with its log in the run folder.
 6. Waits until both answer over HTTP, then logs in both users through `~/.claude/kit/login-state.cjs <fe-port> <email>` and copies each storage state into the run folder.
 7. Runs Playwright with one worker and video on for every test.
 8. Stops exactly the process groups it started, also on Ctrl+C, SIGTERM or a crash, unless `--keep-stack` is given. It deletes the copied login states.
 9. Writes the run folder and prints the verdict prediction.
 
-At most `QA_LOCAL_MAX_RUNS` runs at a time (default 2, each in its own slot `.run.lock.<n>` with ports 50 apart). A run of a ticket that already has one, a run on a worktree another run is using, or one past the limit stops with exit 5; wait and run it again.
+At most `QA_LOCAL_MAX_RUNS` runs at a time (default 1, because backends on one workspace share Redis db 0 and take each other's queue jobs; each run has its own slot `.run.lock.<n>` with ports 50 apart). Sessions still prepare test cases in parallel and wait for the slot. A run of a ticket that already has one, a run on a worktree another run is using, or one past the limit stops with exit 5; wait and run it again.
 
 `--smoke` marks a trial run made while the specs are still being written: `progress.json` and `results.json` carry `smoke: true`, and DOCK takes no verdict and sends no fix from it.
 
