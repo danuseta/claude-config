@@ -267,6 +267,12 @@ function createSousGuard({ platform = process.platform, paths = resolvePaths(), 
 		const w = words(rest);
 		while (w.length && (/^(NO_COLOR|FORCE_COLOR|CI|TZ)=[^\s]*$/.test(w[0]) || w[0] === "rtk")) w.shift();
 		if (!w.length) return "empty command";
+		// The kit's prettier check of the changed lines: node <kit>/prettier-changed.cjs <base> [file...], files inside the worktree.
+		if (w[0] === "node" && w[1] && norm(w[1], here) === `${kit}/prettier-changed.cjs`) {
+			if (!w[2] || w[2].startsWith("-")) return "prettier-changed.cjs needs the base branch first: node <kit>/prettier-changed.cjs <base> [file...]";
+			for (const file of w.slice(3)) if (!rootOf(norm(file, here), roots)) return `prettier-changed.cjs: ${file} is outside the worktree`;
+			return null;
+		}
 		for (const a of w.slice(1)) {
 			const v = a.startsWith("-") ? (a.includes("=") ? a.slice(a.indexOf("=") + 1) : "") : a;
 			if (!v || (!/[\\/]/.test(v) && !/^~/.test(v) && !fs.existsSync(P.resolve(here, v)))) continue;

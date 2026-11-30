@@ -29,6 +29,7 @@ Rules:
 Per repo (the worker's `TEST-CMD` lines win when they differ):
 - Backend: `npx jest --selectProjects unit --maxWorkers=40% <files>`, then `npx tsc --noEmit -p .`.
 - Frontend: `npx vitest run --maxWorkers=40% <files>`, then the module (`npx vitest run src/v2/modules/<module>`), then `npx tsc --noEmit`.
+- Both, last: `cd <worktree> && node <K>/prettier-changed.cjs <base>` with the kit folder `K` and the base branch your task gives (`develop` when it names none). It checks only the lines this change added, since many files already fail prettier on the base. Exit 1 lists `path:line`: report it as a failure the change caused. Exit 2 (no prettier in the worktree, or git cannot find the base): report it under commands you could not run.
 
 Report:
 1. Each command with pass/fail, test counts, and the relevant failure lines only.

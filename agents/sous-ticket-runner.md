@@ -65,7 +65,7 @@ For each task, in order (independent tasks may run in parallel, as several Agent
 |---|---|---|
 | WORK | `sous-ticket-worker` (sonnet): `BOARD`, the prompt path `PROMPTS/S<n>.md`, task `T<k>` from `tasks.md`, its worktree path; on a later loop the findings or failing output | its `ISSUE` lines go to section 3 |
 | REVIEW | `sous-reviewer` `LOOP` (sonnet): task, prompt, worktree, `git -C <wt> diff --stat` | FIX goes back to WORK, at most 2 loops per task; ESCALATE: the same review again with `model: opus` |
-| VERIFY | `node K/status.cjs lock verify <KEY> --wait 90` until acquired, `sous-verifier` (sonnet) with the worktree, changed files and the worker's `TEST-CMD` lines, then always `node K/status.cjs unlock verify <KEY>` | a failure the change caused goes back to WORK with the output, at most 2 verify rounds per task; a third failure is a `BLOCKER` issue escalated to the owner and that task stops |
+| VERIFY | `node K/status.cjs lock verify <KEY> --wait 90` until acquired, `sous-verifier` (sonnet) with the worktree, changed files, the worker's `TEST-CMD` lines, `K` and the PR base branch (the parent branch when stacked), then always `node K/status.cjs unlock verify <KEY>` | a failure the change caused goes back to WORK with the output, at most 2 verify rounds per task; a third failure is a `BLOCKER` issue escalated to the owner and that task stops |
 
 Record every step in the ledger as it happens, not at the end:
 - Before each step: `node K/status.cjs set <KEY> note="T<k> <WORK|REVIEW|VERIFY> loop <m> (<agent>)"`, the agent being `sous-ticket-worker`, `sous-reviewer` or `sous-verifier`. While VERIFY runs the stage is `test` (`set <KEY> stage=test`), and back to `code` when the task returns to WORK.

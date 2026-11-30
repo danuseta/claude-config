@@ -245,6 +245,12 @@ test('verify guard: tests and type checks inside a worktree, no installs, server
     assert.equal(g.check('verify', ['@wt', '@evidence'], bash(`cd ${wt} && NO_COLOR=1 rtk jest src/a.test.ts --outputFile=${ev}`)), null, 'the agent prompt form');
     assert.match(v(`cd ${wt} && npx jest --outputFile=${ev}`), /outside/, 'evidence only when the hook names it');
     assert.match(v(`cd ${wt} && NODE_OPTIONS=--require=x npm test`), /not allowed for the verifier/);
+    const kitDir = wt.startsWith('E:') ? 'C:/Users/danus/.claude-kantor/kit' : '/home/coder/.claude/kit';
+    assert.equal(v(`cd ${wt} && node ${kitDir}/prettier-changed.cjs develop`), null, 'the kit prettier check of the changed lines');
+    assert.equal(v(`cd ${wt} && node ${kitDir}/prettier-changed.cjs feat/QRD-1-x src/a.ts`), null, 'with files in the worktree');
+    assert.match(v(`cd ${wt} && node ${kitDir}/prettier-changed.cjs`), /needs the base branch/);
+    assert.match(v(`cd ${wt} && node ${kitDir}/prettier-changed.cjs develop ../../etc/x.ts`), /outside the worktree/);
+    assert.match(v(`cd ${wt} && node ${kitDir}/status.cjs show QRD-1`), /outside/, 'no other kit script');
   }
 });
 
