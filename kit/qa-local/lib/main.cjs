@@ -389,8 +389,16 @@ async function bootStack(ctx, dirs, guard) {
 	const fePort = await stack.freePort(Math.max(5300, Number(bases.fe) || 5300) + offset, guard, [bePort]);
 	for (const p of [bePort, fePort]) if (guard.has(String(p))) throw new Error(`refused protected port ${p}`);
 	log(`ports: backend ${bePort}, frontend ${fePort}`);
+	// A dead MongoDB or Redis sidecar turns every test case into Blocked; say so before the stack starts.
+	for (const t of stack.serviceTargets(dirs.be.dir)) {
+		if (!(await stack.reachable(t.host, t.port))) throw new Error(`${t.name} at ${t.host}:${t.port} does not answer; start it (the workspace sidecar) and run again`);
+	}
+	// QA local predicts QA UAT, and UAT runs the real model, so the backend runs without the kit's AI stub here.
+	// QA_LOCAL_AI_STUB=1 brings the stub back (no model calls, agent runs never happen).
 	const preload = path.join(KIT, "ai-preload.cjs");
-	const beArgs = fs.existsSync(preload) ? ["tsx", "--require", preload, "src/core/app.ts"] : ["tsx", "src/core/app.ts"];
+	const stubbed = process.env.QA_LOCAL_AI_STUB === "1" && fs.existsSync(preload);
+	const beArgs = stubbed ? ["tsx", "--require", preload, "src/core/app.ts"] : ["tsx", "src/core/app.ts"];
+	log(stubbed ? "backend AI: kit stub (QA_LOCAL_AI_STUB=1)" : "backend AI: real model, as on UAT");
 	const be = stack.start({ name: "be", cwd: dirs.be.dir, args: beArgs, env: stack.backendEnv(dirs.be.dir, bePort), log: path.join(ctx.runDir, "logs", "be.log"), port: bePort, marker: "tsx" });
 	ctx.started.push(be);
 	stack.record(ctx.runDir, ctx.started);
