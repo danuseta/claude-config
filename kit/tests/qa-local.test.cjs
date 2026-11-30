@@ -203,3 +203,22 @@ test('a run stopped by a signal is written failed with the signal, so DOCK does 
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'progress.json'), 'utf8')).error, 'Stopped by SIGTERM', 'only the first stop is written');
   } finally { rmrf(dir); }
 });
+
+test('the QA stack names MongoDB and Redis from the backend .env and tells a dead one from a live one', async () => {
+  const stack = require(path.join(LOCAL, 'lib', 'stack.cjs'));
+  const net = require('net');
+  const dir = tmp('qa-local-svc');
+  try {
+    fs.writeFileSync(path.join(dir, '.env'), 'MONGO_CONN_STRING=mongodb://u:p@localhost:27018/qonflo?authSource=admin\nREDIS_HOST=127.0.0.1\nREDIS_PORT=6380\n');
+    assert.deepEqual(stack.serviceTargets(dir), [{ name: 'MongoDB', host: 'localhost', port: 27018 }, { name: 'Redis', host: '127.0.0.1', port: 6380 }]);
+    fs.writeFileSync(path.join(dir, '.env'), 'MONGO_CONN_STRING=mongodb://mongo/qonflo\nREDIS_URL=redis://redis\n');
+    assert.deepEqual(stack.serviceTargets(dir), [{ name: 'MongoDB', host: 'mongo', port: 27017 }, { name: 'Redis', host: 'redis', port: 6379 }]);
+    const server = net.createServer().listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const { port } = server.address();
+    assert.equal(await stack.reachable('127.0.0.1', port), true);
+    server.close();
+    await new Promise((r) => server.once('close', r));
+    assert.equal(await stack.reachable('127.0.0.1', port, 1000), false);
+  } finally { rmrf(dir); }
+});

@@ -81,6 +81,38 @@ function checkBackendEnv(beDir) {
 	return out;
 }
 
+/** MongoDB and Redis as the backend's .env names them (local hosts only, checked above), with their default ports. */
+function serviceTargets(beDir) {
+	const env = readEnvFile(path.join(beDir, ".env"));
+	const out = [];
+	const m = String(env.MONGO_CONN_STRING || "").match(/^mongodb:\/\/(?:[^@/]*@)?([^/?,]+)/);
+	if (m) {
+		const [host, port] = m[1].split(":");
+		out.push({ name: "MongoDB", host, port: Number(port) || 27017 });
+	}
+	if (env.REDIS_URL) {
+		try {
+			const u = new URL(env.REDIS_URL);
+			out.push({ name: "Redis", host: u.hostname, port: Number(u.port) || 6379 });
+		} catch {}
+	} else if (env.REDIS_HOST) out.push({ name: "Redis", host: env.REDIS_HOST, port: Number(env.REDIS_PORT) || 6379 });
+	return out;
+}
+
+/** True when something accepts a TCP connection on host:port within the time. */
+function reachable(host, port, timeoutMs = 3000) {
+	return new Promise((resolve) => {
+		const socket = net.connect({ host, port });
+		const done = (ok) => {
+			socket.destroy();
+			resolve(ok);
+		};
+		socket.setTimeout(timeoutMs, () => done(false));
+		socket.once("connect", () => done(true));
+		socket.once("error", () => done(false));
+	});
+}
+
 function backendEnv(beDir, port) {
 	const fileEnv = readEnvFile(path.join(beDir, ".env"));
 	const env = { ...process.env };
@@ -217,6 +249,8 @@ module.exports = {
 	freePort,
 	readEnvFile,
 	checkBackendEnv,
+	serviceTargets,
+	reachable,
 	backendEnv,
 	isLocalUrl,
 	start,
