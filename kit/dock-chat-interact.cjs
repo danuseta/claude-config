@@ -285,6 +285,16 @@ function optionArgs(options, { catalog, modes = MODES, log = () => {} }) {
 	return out;
 }
 
+// A Duet session (title "Duet-<dev>-<YYYYMMDD>", or options.toolProfile 'duet-read-only') may only read. --tools is the hard limit: the
+// allow and deny lists alone leave Skill, Workflow, CronCreate and similar tools loaded. No MCP server starts.
+const DUET_PROFILE = 'duet-read-only';
+const DUET_ARGS = Object.freeze(['--tools', 'Read,Grep,Glob', '--allowedTools', 'Read,Grep,Glob', '--disallowedTools', 'Bash,PowerShell,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,Agent,mcp__*', '--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config']);
+function toolProfileArgs(msg) {
+	const m = isObj(msg) ? msg : {};
+	const duet = /^Duet-/.test(String(m.title || '')) || (isObj(m.options) && m.options.toolProfile === DUET_PROFILE);
+	return duet ? [...DUET_ARGS] : [];
+}
+
 function createAsker(d) {
 	const now = d.now || Date.now;
 	const pending = new Map();
@@ -406,4 +416,4 @@ function createAsker(d) {
 	};
 }
 
-module.exports = { CAPS, MODES, WORDS, EDIT_TOOLS, SHELL_TOOLS, suggestionsOf, ruleKey, createAllowStore, buildAsk, decide, optionArgs, createAsker, editTarget, uuidOf, isShell, rand };
+module.exports = { CAPS, MODES, WORDS, EDIT_TOOLS, SHELL_TOOLS, suggestionsOf, ruleKey, createAllowStore, buildAsk, decide, optionArgs, DUET_ARGS, toolProfileArgs, createAsker, editTarget, uuidOf, isShell, rand };

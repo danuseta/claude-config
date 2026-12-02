@@ -701,6 +701,27 @@ test('options: an unknown model, a value starting with "-", an effort the model 
   }
 });
 
+test('a Duet session (title Duet-, or options.toolProfile duet-read-only) launches claude read-only; other sessions get none of those flags', async () => {
+  const { DUET_ARGS } = require('../dock-chat-interact.cjs');
+  const has = (argv) => { const i = argv.indexOf('--tools'); return i >= 0 && JSON.stringify(argv.slice(i, i + DUET_ARGS.length)) === JSON.stringify(DUET_ARGS); };
+  const flags = ['--tools', '--allowedTools', '--disallowedTools', '--mcp-config', '--strict-mcp-config'];
+  const byTitle = await turn({ script: SAY, dock: { message: { title: 'Duet-danu-20261203', options: { permissionMode: 'plan' } } } });
+  assert.equal(byTitle.r.code, 0, byTitle.r.stderr);
+  assert.ok(has(byTitle.argv), byTitle.argv.join(' '));
+  assert.equal(byTitle.argv[byTitle.argv.indexOf('--permission-mode') + 1], 'plan');
+  assert.equal(byTitle.argv[byTitle.argv.indexOf('--disallowedTools') + 1], 'Bash,PowerShell,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,Agent,mcp__*');
+  const byOption = await turn({ script: SAY, dock: { message: { title: 'Plain chat', options: { toolProfile: 'duet-read-only' } } } });
+  assert.ok(has(byOption.argv), byOption.argv.join(' '));
+  const legacy = await turn({ script: SAY, dock: { waitStatus: 404, waitError: 'Not found', message: { title: 'Duet-danu-20261203' } } });
+  assert.ok(!legacy.argv.includes('--input-format'));
+  assert.ok(has(legacy.argv), legacy.argv.join(' '));
+  for (const message of [{ title: 'Judge-QRD-1', options: { permissionMode: 'plan' } }, { title: 'my Duet-x' }, { options: { toolProfile: 'other' } }, {}]) {
+    const t = await turn({ script: SAY, dock: { message } });
+    assert.equal(t.r.code, 0, t.r.stderr);
+    for (const f of flags) assert.ok(!t.argv.includes(f), `${JSON.stringify(message)}: ${f}`);
+  }
+});
+
 test('options: the configured permissionMode is used when the message has none, and the model comes from system/init, not from a flag', async () => {
   const t = await turn({ script: SAY, config: { permissionMode: 'acceptEdits' } });
   assert.equal(t.argv[t.argv.indexOf('--permission-mode') + 1], 'acceptEdits');

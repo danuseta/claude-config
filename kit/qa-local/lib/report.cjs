@@ -122,7 +122,10 @@ function summaryMd(r) {
 	const vids = r.tcs.filter((t) => t.video).map((t) => t.video);
 	lines.push(`- Evidence: ${vids.length ? vids.join(", ") : "no video"}.`);
 	lines.push(`- Stack: ${["be", "fe"].map((p) => { const s = r.stack[p] || {}; return `${p} ${cell(s.dir)} ${cell(s.branch)}@${cell(s.commit)} ${cell(s.url)}`; }).join("; ")}. Stopped: ${r.stack.stopped.length ? r.stack.stopped.join("; ") : "nothing started by this run"}.`);
+	if (r.sandbox) lines.push(`- Sandbox: slot ${r.sandbox.slot}, database ${cell(r.sandbox.database)}, Redis ${r.sandbox.redisPort ? `127.0.0.1:${r.sandbox.redisPort}` : "shared"}${r.sandbox.shared.length ? `; shared: ${r.sandbox.shared.join("; ")}` : ""}.`);
 	if (r.infraError) lines.push(`- Run error: ${cell(r.infraError).slice(0, 500)}`);
+	const warn = (r.steward && r.steward.warnings) || [];
+	if (warn.length) lines.push("", "## QA steward", "", "Checked before the run; the run was not blocked.", "", ...warn.map((w) => `- ${w}`));
 	lines.push("", "## Test cases", "", "| TC ID | AC Ref | Test Scenario | Status | Finding | Severity | Actual Result | Notes | Evidence |", "|---|---|---|---|---|---|---|---|---|");
 	for (const t of r.tcs) {
 		const actual = t.qaStatus === "Passed" ? "As expected" : cell((t.error || "").split("\n")[0]).slice(0, 200);
