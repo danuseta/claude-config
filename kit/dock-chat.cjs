@@ -937,6 +937,7 @@ async function runLegacy(msg, cfg, opts, claude) {
 	if (mode) args.push("--permission-mode", mode);
 	if (opts.maxTurns) args.push("--max-turns", String(opts.maxTurns));
 	args.push(...chosen.args);
+	args.push(...interact.toolProfileArgs(msg));
 	if (opts.appendSystemPrompt) args.push("--append-system-prompt", opts.appendSystemPrompt);
 	if (opts.settingsFile) args.push("--settings", opts.settingsFile);
 	args.push(...opts.extraArgs);

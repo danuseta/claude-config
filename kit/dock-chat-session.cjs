@@ -52,6 +52,7 @@ async function runInteractiveTurn(msg, cfg, opts, d) {
 	if (mode) args.push('--permission-mode', mode);
 	if (opts.maxTurns) args.push('--max-turns', String(opts.maxTurns));
 	args.push(...chosen.args);
+	args.push(...interact.toolProfileArgs(msg));
 	if (att.files.length && att.dir) args.push('--add-dir', att.dir);
 	if (opts.appendSystemPrompt) args.push('--append-system-prompt', opts.appendSystemPrompt);
 	if (opts.settingsFile) args.push('--settings', opts.settingsFile);
