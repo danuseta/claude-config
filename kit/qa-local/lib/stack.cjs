@@ -113,12 +113,13 @@ function reachable(host, port, timeoutMs = 3000) {
 	});
 }
 
-function backendEnv(beDir, port) {
+// dotenv never overrides a variable that is already set, so `extra` (the sandbox database and Redis) wins over the .env.
+function backendEnv(beDir, port, extra = {}) {
 	const fileEnv = readEnvFile(path.join(beDir, ".env"));
 	const env = { ...process.env };
 	for (const k of Object.keys(fileEnv)) if (k !== "PORT") delete env[k];
 	env.PORT = String(port);
-	return env;
+	return Object.assign(env, extra);
 }
 
 function isLocalUrl(u) {
@@ -126,10 +127,10 @@ function isLocalUrl(u) {
 	return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
 }
 
-function start({ name, cwd, args, env, log, port, marker }) {
-	const pnpm = fs.existsSync(path.join(cwd, "pnpm-lock.yaml"));
-	const cmd = pnpm ? "pnpm" : "npx";
-	const argv = pnpm ? ["exec", ...args] : ["--no", "--", ...args];
+function start({ name, cwd, args, env, log, port, marker, bin = null }) {
+	const pnpm = !bin && fs.existsSync(path.join(cwd, "pnpm-lock.yaml"));
+	const cmd = bin || (pnpm ? "pnpm" : "npx");
+	const argv = bin ? args : pnpm ? ["exec", ...args] : ["--no", "--", ...args];
 	const fd = fs.openSync(log, "a");
 	const child = spawn(cmd, argv, { cwd, env, detached: true, stdio: ["ignore", fd, fd] });
 	fs.closeSync(fd);
