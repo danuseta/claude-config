@@ -944,7 +944,7 @@ async function runLegacy(msg, cfg, opts, claude) {
 
 	const env = childEnv({ ...opts, agent: msg.agent });
 	let stderrTail = "", timedOut = false, spawnError = null;
-	child = spawn(claude.cmd, args, { cwd: opts.cwd, env, shell: false, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+	child = spawn(claude.cmd, interact.duetSettingsArgs(args, msg, opts.settingsFile), { cwd: opts.cwd, env, shell: false, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 	core.setChild(child);
 	const untrack = track(child);
 	child.on("error", (e) => { spawnError = e; });
