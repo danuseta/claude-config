@@ -64,7 +64,7 @@ async function runInteractiveTurn(msg, cfg, opts, d) {
 	let stderrTail = '', timedOut = false, spawnError = null, closedByServer = false, stopped = false, afterResult = false, ended = false, stdinOpen = true, exited = false;
 	const initId = `init-${interact.rand()}`;
 	let initEvent = null, initResponse = null, resultEvent = null;
-	const child = spawn(claude.cmd, args, { cwd: opts.cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+	const child = spawn(claude.cmd, interact.duetSettingsArgs(args, msg, opts.settingsFile), { cwd: opts.cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 	core.setChild(child);
 	const untrack = d.track(child);
 	child.on('error', (e) => { spawnError = e; });

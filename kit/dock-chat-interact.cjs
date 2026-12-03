@@ -295,6 +295,24 @@ function toolProfileArgs(msg) {
 	return duet ? [...DUET_ARGS] : [];
 }
 
+// A Duet turn also runs no hook (user, project or plugin) and loads no CLAUDE.md or auto-memory: only what DOCK sends shapes the reply.
+// claude keeps only the last --settings, so every --settings of the turn is folded into one value with these keys on top. The fold goes
+// into ownFile (the turn's own 0600 account file) when there is one, so a token never moves onto the command line.
+const DUET_SETTINGS = Object.freeze({ disableAllHooks: true, claudeMdExcludes: ['**/*'], autoMemoryEnabled: false });
+function duetSettingsArgs(args, msg, ownFile) {
+	if (!toolProfileArgs(msg).length) return args;
+	const out = [], merged = {};
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] !== '--settings' || i + 1 >= args.length) { out.push(args[i]); continue; }
+		const v = String(args[++i]);
+		Object.assign(merged, JSON.parse(v.trim().startsWith('{') ? v : fs.readFileSync(v, 'utf8')));
+	}
+	Object.assign(merged, DUET_SETTINGS);
+	if (ownFile) { fs.writeFileSync(ownFile, JSON.stringify(merged), { mode: 0o600 }); out.push('--settings', ownFile); }
+	else out.push('--settings', JSON.stringify(merged));
+	return out;
+}
+
 function createAsker(d) {
 	const now = d.now || Date.now;
 	const pending = new Map();
@@ -416,4 +434,4 @@ function createAsker(d) {
 	};
 }
 
-module.exports = { CAPS, MODES, WORDS, EDIT_TOOLS, SHELL_TOOLS, suggestionsOf, ruleKey, createAllowStore, buildAsk, decide, optionArgs, DUET_ARGS, toolProfileArgs, createAsker, editTarget, uuidOf, isShell, rand };
+module.exports = { CAPS, MODES, WORDS, EDIT_TOOLS, SHELL_TOOLS, suggestionsOf, ruleKey, createAllowStore, buildAsk, decide, optionArgs, DUET_ARGS, DUET_SETTINGS, toolProfileArgs, duetSettingsArgs, createAsker, editTarget, uuidOf, isShell, rand };

@@ -703,8 +703,9 @@ test('options: an unknown model, a value starting with "-", an effort the model 
 
 test('a Duet session (title Duet-, or options.toolProfile duet-read-only) launches claude read-only; other sessions get none of those flags', async () => {
   const { DUET_ARGS } = require('../dock-chat-interact.cjs');
-  const has = (argv) => { const i = argv.indexOf('--tools'); return i >= 0 && JSON.stringify(argv.slice(i, i + DUET_ARGS.length)) === JSON.stringify(DUET_ARGS); };
-  const flags = ['--tools', '--allowedTools', '--disallowedTools', '--mcp-config', '--strict-mcp-config'];
+  const noHooks = (argv) => argv.filter((a) => a === '--settings').length === 1 && JSON.stringify(JSON.parse(argv[argv.lastIndexOf('--settings') + 1])) === '{"disableAllHooks":true,"claudeMdExcludes":["**/*"],"autoMemoryEnabled":false}';
+  const has = (argv) => { const i = argv.indexOf('--tools'); return i >= 0 && JSON.stringify(argv.slice(i, i + DUET_ARGS.length)) === JSON.stringify(DUET_ARGS) && noHooks(argv); };
+  const flags = ['--tools', '--allowedTools', '--disallowedTools', '--mcp-config', '--strict-mcp-config', '--settings'];
   const byTitle = await turn({ script: SAY, dock: { message: { title: 'Duet-danu-20261203', options: { permissionMode: 'plan' } } } });
   assert.equal(byTitle.r.code, 0, byTitle.r.stderr);
   assert.ok(has(byTitle.argv), byTitle.argv.join(' '));
@@ -720,6 +721,21 @@ test('a Duet session (title Duet-, or options.toolProfile duet-read-only) launch
     assert.equal(t.r.code, 0, t.r.stderr);
     for (const f of flags) assert.ok(!t.argv.includes(f), `${JSON.stringify(message)}: ${f}`);
   }
+});
+
+test('a Duet turn folds every --settings into one with hooks, CLAUDE.md and auto-memory off; the account file keeps its token and stays the only file', () => {
+  const { duetSettingsArgs, DUET_SETTINGS } = require('../dock-chat-interact.cjs');
+  const duet = { title: 'Duet-danu-20261203' };
+  const plain = ['-p', 'x', '--settings', '{"fastMode":true}'];
+  assert.equal(duetSettingsArgs(plain, { title: 'Plain' }, null), plain);
+  const inline = duetSettingsArgs(['-p', 'x', '--settings', '{"fastMode":true,"disableAllHooks":false}', '--verbose'], duet, null);
+  assert.deepEqual(inline.slice(0, 3), ['-p', 'x', '--verbose']);
+  assert.deepEqual(JSON.parse(inline[4]), { fastMode: true, ...DUET_SETTINGS });
+  const file = path.join(tmp('duet-settings'), 'settings.json');
+  fs.writeFileSync(file, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'tok' } }));
+  const own = duetSettingsArgs(['--settings', '{"fastMode":true}', '--settings', file], duet, file);
+  assert.deepEqual(own, ['--settings', file]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { fastMode: true, env: { CLAUDE_CODE_OAUTH_TOKEN: 'tok' }, ...DUET_SETTINGS });
 });
 
 test('options: the configured permissionMode is used when the message has none, and the model comes from system/init, not from a flag', async () => {
