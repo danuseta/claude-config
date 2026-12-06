@@ -9,6 +9,7 @@ const report = require("./report.cjs");
 const progress = require("./progress.cjs");
 const sandbox = require("./sandbox.cjs");
 const steward = require("./steward.cjs");
+const { freshenWorktree } = require("./freshen.cjs");
 
 const { resolveLocalPaths } = require("./paths.cjs");
 
@@ -187,6 +188,11 @@ function resolveDir(flag, key, suffix, main) {
 function preflightStack(key, opts) {
 	const be = resolveDir(opts.be, key, "be", MAIN_BE);
 	const fe = resolveDir(opts.fe, key, "fe", MAIN_FE);
+	for (const d of [be, fe]) {
+		if (!d.how.startsWith("worktree") || !fs.existsSync(d.dir)) continue;
+		const moved = freshenWorktree(d.dir, key);
+		if (moved) log(`${path.basename(d.dir)}: ${moved}`);
+	}
 	const problems = [];
 	for (const [part, d, entry] of [["backend", be, "src/core/app.ts"], ["frontend", fe, "package.json"]]) {
 		if (!fs.existsSync(d.dir)) problems.push(`${part} dir ${d.dir} does not exist`);

@@ -225,3 +225,33 @@ test('the QA stack names MongoDB and Redis from the backend .env and tells a dea
     assert.equal(await stack.reachable('127.0.0.1', port, 1000), false);
   } finally { rmrf(dir); }
 });
+
+test('a ticket worktree behind a newer fix of the ticket on develop is stale; a branch still being built is not', () => {
+	const { staleBy } = require('../qa-local/lib/freshen.cjs');
+	assert.equal(staleBy({ merged: 'a489db4', mergedAt: 200, headAt: 100, inHead: false }), true);
+	assert.equal(staleBy({ merged: 'a489db4', mergedAt: 100, headAt: 200, inHead: false }), false);
+	assert.equal(staleBy({ merged: 'a489db4', mergedAt: 200, headAt: 100, inHead: true }), false);
+	assert.equal(staleBy({ merged: '', mergedAt: 0, headAt: 100, inHead: false }), false);
+});
+
+test('freshenWorktree moves a stale clean worktree to develop and leaves a dirty one as it is', () => {
+	const { freshenWorktree } = require('../qa-local/lib/freshen.cjs');
+	const fake = (dirty) => {
+		const calls = [];
+		const git = (_dir, args) => {
+			calls.push(args[0]);
+			if (args[0] === 'log' && args.includes('origin/develop')) return 'a489db4d9aaaa 200';
+			if (args[0] === 'merge-base') throw new Error('not an ancestor');
+			if (args[0] === 'log') return '100';
+			if (args[0] === 'status') return dirty ? ' M src/a.ts' : '';
+			return '';
+		};
+		return { git, calls };
+	};
+	const clean = fake(false);
+	assert.match(freshenWorktree('/wt', 'QRD-1647', clean.git), /moved to origin\/develop/);
+	assert.ok(clean.calls.includes('checkout'));
+	const dirty = fake(true);
+	assert.match(freshenWorktree('/wt', 'QRD-1647', dirty.git), /uncommitted changes/);
+	assert.ok(!dirty.calls.includes('checkout'));
+});
