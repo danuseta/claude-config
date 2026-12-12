@@ -561,7 +561,7 @@ async function loginAll(ctx, users) {
 	return states;
 }
 
-async function runPlaywright(ctx, only = null) {
+async function runPlaywright(ctx, only = null, ids = []) {
 	const reportFile = path.join(ctx.runDir, only ? `pw-report-${only}.json` : "pw-report.json");
 	const env = {
 		...process.env,
@@ -581,7 +581,7 @@ async function runPlaywright(ctx, only = null) {
 	};
 	log(only ? `playwright: again ${only}` : "playwright: workers=1, video on");
 	if (!only) ctx.progress.testsStarted();
-	const grep = only ? ["--grep", `\\b${only.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`] : [];
+	const grep = only ? heal.rerunFlags(ids, ctx.runDir, only) : [];
 	const r = await runChild(process.execPath, [PW_CLI, "test", "--config", path.join(QA_CODE, "playwright.config.ts"), ...grep], {
 		cwd: QA_LOCAL,
 		env,
@@ -780,17 +780,30 @@ async function main() {
 		ctx.pw = await runPlaywright(ctx);
 		ctx.tcs = report.collect(ctx.pw.json, ctx.runDir, ctx.inputs.ac);
 		if (ctx.services) {
-			const healed = await heal.heal({
-				tcs: ctx.tcs,
-				services: ctx.services,
-				record: (h) => ctx.progress.heal(h),
-				rerun: async (tc) => {
-					const again = await runPlaywright(ctx, tc.id);
-					return report.collect(again.json, ctx.runDir, ctx.inputs.ac).find((t) => t.id === tc.id && t.kind !== "missing") || null;
-				},
-			});
-			ctx.tcs = healed.tcs;
-			ctx.heals = healed.heals;
+			let rounds = 0;
+			try {
+				const healed = await heal.heal({
+					tcs: ctx.tcs,
+					services: ctx.services,
+					record: (h) => {
+						ctx.heals.push(h);
+						ctx.progress.heal(h);
+					},
+					rerun: async (ids, { restarted }) => {
+						try {
+							if (restarted.some((name) => name === "redis" || name === "be")) ctx.states = await loginAll(ctx, users);
+							const again = await runPlaywright(ctx, `heal-${++rounds}`, ids);
+							return report.collect(again.json, ctx.runDir, ctx.inputs.ac).filter((t) => ids.includes(t.id) && t.kind !== "missing");
+						} catch (e) {
+							log(`heal rerun failed: ${e.message}`);
+							return null;
+						}
+					},
+				});
+				ctx.tcs = healed.tcs;
+			} catch (e) {
+				log(`heal failed: ${e.message}`);
+			}
 		}
 		ctx.progress.step("tests", "done");
 	} catch (e) {

@@ -1,5 +1,6 @@
 "use strict";
 const fs = require("fs");
+const path = require("path");
 const { STATUS_RULES } = require("./judge.cjs");
 
 const MAX_HEALS = 2;
@@ -29,19 +30,16 @@ function blockEnvironment(tc) {
 	return { ...tc, kind: "environment", qaStatus: "Blocked", finding: null, severity: null, statusRule: STATUS_RULES.environment };
 }
 
-/**
- * services: { name: { check(): Promise<boolean>, restart?(): Promise<void> } } in start order (dependencies first).
- * rerun(tc) runs that one TC again and resolves to its new row or null. At most `max` restarts per run; a service that
- * does not come back stops healing and leaves the TC Blocked with kind "environment".
- */
 async function heal({ tcs, services, rerun, record = () => {}, env = process.env, max = MAX_HEALS, now = () => new Date().toISOString() }) {
 	const heals = [];
 	const out = tcs.slice();
 	if (!enabled(env)) return { tcs: out, heals };
 	let used = 0;
+	const restarted = new Set();
+	const pending = [];
 	for (let i = 0; i < out.length; i++) {
 		const tc = out[i];
-		if (!isInfraFailure(tc)) continue;
+		if (!isInfraFailure(tc) || tc.kind === "missing" || /^NOID-/.test(tc.id)) continue;
 		const dead = [];
 		for (const [name, svc] of Object.entries(services)) if (!(await svc.check())) dead.push([name, svc]);
 		if (dead.length) {
@@ -55,6 +53,7 @@ async function heal({ tcs, services, rerun, record = () => {}, env = process.env
 						ok = await svc.check();
 					}
 				} catch {}
+				restarted.add(name);
 				const entry = { tc: tc.id, service: name, at: now(), ok };
 				heals.push(entry);
 				record(entry);
@@ -64,10 +63,27 @@ async function heal({ tcs, services, rerun, record = () => {}, env = process.env
 				}
 			}
 		} else if (!heals.length) continue;
-		const again = await rerun(tc);
-		if (again) out[i] = { ...again, healed: true };
+		pending.push(i);
+	}
+	if (pending.length) {
+		const ids = [...new Set(pending.map((i) => out[i].id))];
+		let rows = null;
+		try {
+			rows = await rerun(ids, { restarted: [...restarted] });
+		} catch {}
+		for (const i of pending) {
+			const same = (rows || []).filter((row) => row.id === out[i].id);
+			const was = out[i];
+			const again = same.find((row) => row.title === was.title && row.file === was.file && row.line === was.line) || same.find((row) => row.title === was.title) || same[0];
+			if (again) out[i] = { ...again, healed: true };
+		}
 	}
 	return { tcs: out, heals };
+}
+
+function rerunFlags(ids, runDir, name) {
+	const esc = (id) => id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return ["--grep", `\\b(?:${ids.map(esc).join("|")})\\b`, "--output", path.join(runDir, `pw-output-${name}`)];
 }
 
 function partialInfo(tcs) {
@@ -109,4 +125,4 @@ function markFlaky(tcs, history, commit) {
 	return tcs;
 }
 
-module.exports = { INFRA_PATTERNS, MAX_HEALS, HISTORY_CAP, enabled, isInfraFailure, blockEnvironment, heal, partialInfo, applyPartial, recordHistory, markFlaky };
+module.exports = { INFRA_PATTERNS, MAX_HEALS, HISTORY_CAP, enabled, isInfraFailure, blockEnvironment, heal, rerunFlags, partialInfo, applyPartial, recordHistory, markFlaky };

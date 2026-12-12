@@ -370,7 +370,7 @@ test('heal: vite dies mid-run, the fake vite restarts, the TC runs again and pas
 		services: { vite: svc },
 		record: (h) => recorded.push(h),
 		env: {},
-		rerun: async (tc) => { reruns.push(tc.id); return tcRow(tc.id, 'Passed'); },
+		rerun: async (ids) => { reruns.push(...ids); return ids.map((id) => tcRow(id, 'Passed')); },
 	});
 	assert.equal(vite.restarts, 1);
 	assert.deepEqual(reruns, ['TC-02']);
@@ -381,6 +381,22 @@ test('heal: vite dies mid-run, the fake vite restarts, the TC runs again and pas
 	assert.deepEqual({ tc: out.heals[0].tc, service: out.heals[0].service, ok: out.heals[0].ok }, { tc: 'TC-02', service: 'vite', ok: true });
 	assert.ok(out.heals[0].at);
 	assert.deepEqual(recorded, out.heals);
+});
+
+test('heal: two tests sharing a TC id are each mapped to their own rerun row by title', async () => {
+	const { heal } = healLib();
+	const { svc } = fakeVite();
+	const refused = 'page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5300/';
+	const a = { ...tcRow('TC-02', 'Blocked', refused, 'environment'), title: 'TC-02 desktop', file: 'a.spec.ts', line: 10 };
+	const b = { ...tcRow('TC-02', 'Blocked', refused, 'environment'), title: 'TC-02 mobile', file: 'a.spec.ts', line: 30 };
+	const out = await heal({
+		tcs: [a, b],
+		services: { vite: svc },
+		env: {},
+		rerun: async () => [{ ...tcRow('TC-02', 'Failed', 'expected 1'), title: 'TC-02 mobile', file: 'a.spec.ts', line: 30 }, { ...tcRow('TC-02', 'Passed'), title: 'TC-02 desktop', file: 'a.spec.ts', line: 10 }],
+	});
+	assert.equal(out.tcs[0].qaStatus, 'Passed');
+	assert.equal(out.tcs[1].qaStatus, 'Failed');
 });
 
 test('heal: a service that does not come back leaves the TC Blocked environment and stops healing', async () => {
@@ -402,22 +418,63 @@ test('heal: a service that does not come back leaves the TC Blocked environment 
 	assert.equal(out.tcs[1].qaStatus, 'Failed');
 });
 
-test('heal: at most 2 restarts per run, a product failure is never healed', async () => {
+test('heal: one restart serves every infra TC, a product failure is never healed, one rerun covers the ids', async () => {
 	const { heal } = healLib();
-	let restarts = 0;
-	let down = true;
-	const svc = { check: async () => !down, restart: async () => { restarts++; down = false; } };
+	const { vite, svc } = fakeVite();
+	const calls = [];
 	const out = await heal({
-		tcs: [tcRow('TC-01', 'Blocked', 'ECONNREFUSED', 'environment'), tcRow('TC-02', 'Failed', 'expect(locator).toHaveText Expected: a Received: b'), tcRow('TC-03', 'Blocked', 'ECONNREFUSED', 'environment'), tcRow('TC-04', 'Blocked', 'ECONNREFUSED', 'environment')],
+		tcs: [tcRow('TC-01', 'Blocked', 'ECONNREFUSED', 'environment'), tcRow('TC-02', 'Failed', 'expect(locator).toHaveText Expected: a Received: b'), tcRow('TC-03', 'Blocked', 'ECONNREFUSED', 'environment'), tcRow('TC-01', 'Blocked', 'ECONNREFUSED', 'environment'), tcRow('NOID-4', 'Blocked', 'ECONNREFUSED', 'environment')],
 		services: { vite: svc },
 		env: {},
-		rerun: async (tc) => { down = true; return tcRow(tc.id, 'Blocked', 'ECONNREFUSED', 'environment'); },
+		rerun: async (ids) => { calls.push(ids); return ids.map((id) => tcRow(id, 'Passed')); },
 	});
-	assert.equal(restarts, 2);
-	assert.equal(out.heals.length, 2);
+	assert.equal(vite.restarts, 1);
+	assert.deepEqual(calls, [['TC-01', 'TC-03']]);
 	assert.equal(out.tcs[1].qaStatus, 'Failed');
-	assert.equal(out.tcs[3].qaStatus, 'Blocked');
-	assert.equal(out.tcs[3].healed, undefined);
+	assert.equal(out.tcs[0].healed, true);
+	assert.equal(out.tcs[3].healed, true);
+	assert.equal(out.tcs[4].qaStatus, 'Blocked');
+	assert.equal(out.tcs[4].healed, undefined);
+});
+
+test('heal: a rerun that throws keeps every original failure and the heals', async () => {
+	const { heal } = healLib();
+	const { svc } = fakeVite();
+	const out = await heal({
+		tcs: [tcRow('TC-01', 'Blocked', 'ECONNREFUSED', 'environment')],
+		services: { vite: svc },
+		env: {},
+		rerun: async () => { throw new Error('playwright gone'); },
+	});
+	assert.equal(out.tcs[0].qaStatus, 'Blocked');
+	assert.equal(out.tcs[0].healed, undefined);
+	assert.equal(out.heals.length, 1);
+});
+
+test('heal: the rerun learns which services restarted, so a redis or backend restart logs in again', async () => {
+	const { heal } = healLib();
+	const be = { up: false };
+	let seen = null;
+	await heal({
+		tcs: [tcRow('TC-01', 'Blocked', 'ECONNREFUSED', 'environment')],
+		services: { be: { check: async () => be.up, restart: async () => { be.up = true; } } },
+		env: {},
+		rerun: async (ids, info) => { seen = info.restarted; return []; },
+	});
+	assert.deepEqual(seen, ['be']);
+});
+
+test('heal rerun: one grep with escaped ids and word boundaries, output in its own folder so pw-output stays', () => {
+	const { rerunFlags } = healLib();
+	const flags = rerunFlags(['TC-1', 'QRD.2-TC3'], '/runs/QRD-1/r1', 'heal-1');
+	assert.equal(flags[0], '--grep');
+	const re = new RegExp(flags[1]);
+	assert.ok(re.test('QRD-1-TC-1: login'));
+	assert.ok(!re.test('TC-10: other'));
+	assert.ok(re.test('QRD.2-TC3: x'));
+	assert.ok(!re.test('QRDx2-TC3: x'));
+	assert.deepEqual(flags.slice(2), ['--output', path.join('/runs/QRD-1/r1', 'pw-output-heal-1')]);
+	assert.notEqual(flags[3], path.join('/runs/QRD-1/r1', 'pw-output'));
 });
 
 test('heal: QA_AUTO_HEAL=0 turns healing off', async () => {
