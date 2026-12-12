@@ -7,9 +7,10 @@ const stack = require("./stack.cjs");
 const { judge, acStatus, markSharedSetup } = require("./judge.cjs");
 const report = require("./report.cjs");
 const progress = require("./progress.cjs");
+const preflight = require("./preflight.cjs");
 const sandbox = require("./sandbox.cjs");
 const steward = require("./steward.cjs");
-const { freshenWorktree } = require("./freshen.cjs");
+const { freshenWorktree, runGit } = require("./freshen.cjs");
 
 const { resolveLocalPaths } = require("./paths.cjs");
 
@@ -49,6 +50,7 @@ Inputs (written by an agent step first, see ${QA_CODE}/README.md):
 Options:
   --be <dir>        backend worktree (absolute, relative, or a folder name under ${PROJECTS})
   --fe <dir>        frontend worktree
+  --pair <KEY>      allow --be/--fe to point at the wt-<number> worktree of that other ticket (env QA_ALLOW_OTHER_WORKTREE=1 allows any)
                     default: ${PROJECTS}/wt-<number>*-be|fe when exactly one matches,
                     else the main clones as they are (no branch switch)
   --smoke           a trial run while the specs are still being written: results and progress carry
@@ -94,7 +96,7 @@ function fail(code, msg) {
 }
 
 function parseArgs(argv) {
-	const o = { key: null, be: null, fe: null, feStatus: null, keepStack: false, noStack: false, beUrl: null, feUrl: null, help: false, stop: null, triageStop: null, smoke: false };
+	const o = { key: null, be: null, fe: null, pair: null, feStatus: null, keepStack: false, noStack: false, beUrl: null, feUrl: null, help: false, stop: null, triageStop: null, smoke: false };
 	const value = (i, name) => {
 		if (i >= argv.length || argv[i].startsWith("--")) throw new UsageError(`${name} needs a value`);
 		return argv[i];
@@ -104,6 +106,7 @@ function parseArgs(argv) {
 		if (a === "-h" || a === "--help") o.help = true;
 		else if (a === "--be") o.be = value(++i, a);
 		else if (a === "--fe") o.fe = value(++i, a);
+		else if (a === "--pair") o.pair = value(++i, a);
 		else if (a === "--be-url") o.beUrl = value(++i, a);
 		else if (a === "--fe-url") o.feUrl = value(++i, a);
 		else if (a === "--fe-status") o.feStatus = value(++i, a);
@@ -205,6 +208,17 @@ function preflightStack(key, opts) {
 	if (problems.length) fail(EXIT.INPUT, problems.join("\n"));
 	for (const d of [be, fe]) if (d.how.startsWith("main clone")) log(`warning: ${d.dir} used as it is (${d.how})`);
 	return { be, fe };
+}
+
+function refusePreflight(key, inputs, opts, result, lockFile) {
+	const stamp = utcStamp();
+	const runDir = path.join(QA_LOCAL, "runs", key, stamp);
+	fs.mkdirSync(runDir, { recursive: true });
+	const reason = preflight.refusal(result);
+	progress.create(runDir, { key, runId: stamp, startedAt: new Date().toISOString(), tcs: inputs.ac.tcs, external: false, smoke: opts.smoke, preflight: result }).refused(reason);
+	releaseLock(lockFile);
+	log(`run folder ${runDir}`);
+	fail(EXIT.INPUT, `preflight refused, no test ran and this is not a QA verdict:\n${reason}`);
 }
 
 function preflightExternal(opts, guard) {
@@ -681,6 +695,26 @@ async function main() {
 		for (const s of sb.shared) log(`warning: sandbox slot ${sb.slot} shares the workspace ${s}; this run waits for every other run`);
 	} else if (opts.slot) log(`sandbox slot ${opts.slot}: --no-stack tests a stack this command did not start, so only the slot lock applies`);
 	const lockFile = acquireLock(key, dirs, sb || (opts.slot ? { slot: opts.slot, shared: [] } : null));
+	let preflightResult = null;
+	if (dirs) {
+		const bases = KIT_PATHS.ticketPortBase || { be: 3200, fe: 5300 };
+		const span = sb ? sandbox.PORT_STEP : 200;
+		preflightResult = await preflight.run({
+			key,
+			dirs: [{ part: "backend", ...dirs.be }, { part: "frontend", ...dirs.fe }],
+			ports: [
+				{ name: "backend", base: sb ? sb.ports.be : Math.max(3200, Number(bases.be) || 3200), span },
+				{ name: "frontend", base: sb ? sb.ports.fe : Math.max(5300, Number(bases.fe) || 5300), span },
+			],
+			git: runGit,
+			pair: opts.pair,
+			freePort: (base, portSpan) => stack.freePort(base, guard, [], portSpan),
+		});
+		for (const c of preflightResult.checks) if (c.state === "ok") log(`preflight: ${c.detail}`);
+		if (!preflightResult.ok) {
+			return refusePreflight(key, inputs, opts, preflightResult, lockFile);
+		}
+	}
 	let stewardReport;
 	try {
 		stewardReport = steward.check({ dir: inputs.dir, key, ac: inputs.ac, tcFile: inputs.tcFile, projects: PROJECTS });
@@ -693,7 +727,7 @@ async function main() {
 	for (const d of ["logs", "videos", "auth"]) fs.mkdirSync(path.join(runDir, d), { recursive: true });
 	fs.chmodSync(path.join(runDir, "auth"), 0o700);
 	const ctx = { key, stamp, runDir, opts, inputs, dirs, guard, lockFile, sandbox: sb, sandboxInfo: {}, steward: stewardReport, started: [], startedAt: new Date().toISOString(), urls: external, states: null, pw: null, pwChild: null, infraError: null, stopped: null, cleaned: false };
-	ctx.progress = progress.create(runDir, { key, runId: stamp, startedAt: ctx.startedAt, tcs: inputs.ac.tcs, external: opts.noStack, smoke: opts.smoke });
+	ctx.progress = progress.create(runDir, { key, runId: stamp, startedAt: ctx.startedAt, tcs: inputs.ac.tcs, external: opts.noStack, smoke: opts.smoke, preflight: preflightResult });
 	installCleanup(ctx);
 	log(`run folder ${runDir}`);
 	try {

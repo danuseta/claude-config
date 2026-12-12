@@ -10,7 +10,7 @@ const STEPS = [
 ];
 const LINE_RE = /^\s*(✓|✘|×|-|ok|x)\s+\d+\s+\[[^\]]+\]\s+›.*$/;
 
-function create(runDir, { key, runId, startedAt, tcs, external, smoke = false }) {
+function create(runDir, { key, runId, startedAt, tcs, external, smoke = false, preflight = null }) {
 	const state = {
 		schema: "qonflo-qa-local-progress/1",
 		key,
@@ -24,6 +24,7 @@ function create(runDir, { key, runId, startedAt, tcs, external, smoke = false })
 		step: external ? "login" : "stack",
 		steps: STEPS.map(([id, label]) => ({ id, label, state: external && id === "stack" ? "skipped" : "pending" })),
 		tcs: tcs.map((t) => ({ id: String(t.id), title: t.title || "", ac: Array.isArray(t.ac) ? t.ac : [], state: "pending", seconds: null, video: null, note: null })),
+		preflight,
 		verdict: null,
 		rule: null,
 		counts: null,
@@ -101,8 +102,15 @@ function create(runDir, { key, runId, startedAt, tcs, external, smoke = false })
 		state.finishedAt = new Date().toISOString();
 		save();
 	};
+	const refused = (reason) => {
+		for (const s of state.steps) if (s.state === "pending") s.state = "skipped";
+		state.state = "failed";
+		state.error = `Preflight refused: ${reason}`;
+		state.finishedAt = new Date().toISOString();
+		save();
+	};
 	save();
-	return { step, testsStarted, line, done, stopped, state };
+	return { step, testsStarted, line, done, stopped, refused, state };
 }
 
 module.exports = { create };

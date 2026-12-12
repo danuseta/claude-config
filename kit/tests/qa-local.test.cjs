@@ -255,3 +255,100 @@ test('freshenWorktree moves a stale clean worktree to develop and leaves a dirty
 	assert.match(freshenWorktree('/wt', 'QRD-1647', dirty.git), /uncommitted changes/);
 	assert.ok(!dirty.calls.includes('checkout'));
 });
+
+test('preflight refuses a worktree of another ticket and accepts the ticket\'s own', () => {
+	const { checkWorktreeName } = require('../qa-local/lib/preflight.cjs');
+	assert.match(checkWorktreeName('/p/wt-1002-be', 'QRD-1001'), /not a worktree of QRD-1001/);
+	assert.equal(checkWorktreeName('/p/wt-1001-fix-be', 'QRD-1001'), null);
+	assert.match(checkWorktreeName('/p/wt-10010-be', 'QRD-1001'), /not a worktree/);
+});
+
+test('preflight refuses a dirty tree, fast-forwards a behind tree and tests a diverged one as is', async () => {
+	const { run } = require('../qa-local/lib/preflight.cjs');
+	const dir = tmp('preflight-wt');
+	try {
+		const wt = path.join(dir, 'wt-1001-be');
+		fs.mkdirSync(wt);
+		const world = (over) => {
+			const calls = [];
+			let head = 'aaa1111';
+			const git = (_d, args) => {
+				calls.push(args.join(' '));
+				if (args[0] === 'status') return over.dirty ? ' M src/a.ts' : '';
+				if (args[0] === 'rev-parse') return head;
+				if (args[0] === 'merge-base' && over.diverged) throw new Error('not ancestor');
+				if (args[0] === 'merge' && over.behind) head = 'bbb2222';
+				if (args[0] === 'log' && over.missing) return args.includes('--format=%ct') ? '100' : 'abc123def456 200';
+				return '';
+			};
+			return { git, calls };
+		};
+		const base = (w) => ({ key: 'QRD-1001', dirs: [{ part: 'backend', dir: wt, how: 'worktree wt-1001*-be' }], ports: [], git: w.git, freePort: async (b) => b, freeMb: () => 8000, minMb: 1500 });
+		const behind = await run(base(world({ behind: true })));
+		assert.equal(behind.ok, true);
+		assert.match(behind.checks.find((c) => c.id === 'backend-sync').detail, /fast-forwarded aaa1111 -> bbb2222/);
+		const dirty = world({ dirty: true });
+		const refused = await run(base(dirty));
+		assert.equal(refused.ok, false);
+		assert.match(refused.checks.find((c) => c.id === 'backend-sync').detail, /uncommitted changes/);
+		assert.ok(!dirty.calls.some((c) => c.startsWith('merge')));
+		assert.doesNotMatch(refused.checks.find((c) => c.id === 'backend-sync').detail, /commit or stash/);
+		const diverged = await run(base(world({ diverged: true })));
+		assert.equal(diverged.ok, true);
+		assert.match(diverged.checks.find((c) => c.id === 'backend-sync').detail, /diverged from develop, tested as is/);
+		const missing = world({ diverged: true, missing: true });
+		const stale = await run(base(missing));
+		assert.equal(stale.ok, false);
+		assert.match(stale.checks.find((c) => c.id === 'backend-sync').detail, /missing merged commit abc123def of QRD-1001; QA stopped; owner\/developer must fix the worktree/);
+		assert.ok(!missing.calls.some((c) => c.startsWith('merge ')));
+		const flaggedDirs = [{ part: 'backend', dir: wt, how: 'flag' }];
+		const flagged = await run({ ...base(world({})), key: 'QRD-1002', dirs: flaggedDirs, env: {} });
+		assert.equal(flagged.ok, false);
+		assert.match(flagged.checks[0].detail, /wt-1001-be is a worktree of QRD-1001, not of QRD-1002; pass --pair/);
+		const paired = await run({ ...base(world({})), key: 'QRD-1002', dirs: flaggedDirs, pair: 'QRD-1001', env: {} });
+		assert.equal(paired.ok, true);
+		const otherPair = await run({ ...base(world({})), key: 'QRD-1002', dirs: flaggedDirs, pair: 'QRD-1003', env: {} });
+		assert.equal(otherPair.ok, false);
+		const allowed = await run({ ...base(world({})), key: 'QRD-1002', dirs: flaggedDirs, env: { QA_ALLOW_OTHER_WORKTREE: '1' } });
+		assert.equal(allowed.ok, true);
+		const mainWt = path.join(dir, 'qonflo-be');
+		fs.mkdirSync(mainWt);
+		const plain = await run({ ...base(world({})), key: 'QRD-1002', dirs: [{ part: 'backend', dir: mainWt, how: 'flag' }], env: {} });
+		assert.equal(plain.ok, true);
+		const wrong = await run({ ...base(world({})), key: 'QRD-1002' });
+		assert.equal(wrong.ok, false);
+		assert.match(wrong.checks[0].detail, /not a worktree of QRD-1002/);
+		const main = await run({ ...base(world({})), dirs: [{ part: 'backend', dir: wt, how: 'main clone; no worktree matched' }] });
+		assert.equal(main.checks[0].state, 'skipped');
+	} finally { rmrf(dir); }
+});
+
+test('preflight refuses busy ports and low RAM, and writes its result into progress.json', async () => {
+	const { run, refusal } = require('../qa-local/lib/preflight.cjs');
+	const progress = require('../qa-local/lib/progress.cjs');
+	const common = { key: 'QRD-1001', dirs: [], git: () => '' };
+	const busy = await run({ ...common, ports: [{ name: 'backend', base: 3200, span: 5 }], freePort: async () => { throw new Error('none'); }, freeMb: () => 8000, minMb: 1500 });
+	assert.equal(busy.ok, false);
+	assert.match(refusal(busy), /no free backend port in 3200-3204/);
+	const low = await run({ ...common, ports: [], freePort: async (b) => b, freeMb: () => 400, minMb: 1500 });
+	assert.match(refusal(low), /400 MB of RAM available/);
+	const dir = tmp('preflight-progress');
+	try {
+		const p = progress.create(dir, { key: 'QRD-1001', runId: 'r1', startedAt: new Date().toISOString(), tcs: [{ id: 'TC001' }], external: false, preflight: busy });
+		p.refused(refusal(busy));
+		const saved = JSON.parse(fs.readFileSync(path.join(dir, 'progress.json'), 'utf8'));
+		assert.equal(saved.preflight.ok, false);
+		assert.equal(saved.state, 'failed');
+		assert.equal(saved.verdict, null);
+		assert.match(saved.error, /^Preflight refused/);
+	} finally { rmrf(dir); }
+});
+
+test('preflight reads cgroup v2 memory first and falls back to /proc/meminfo', () => {
+	const { availableMb } = require('../qa-local/lib/preflight.cjs');
+	const files = (map) => (p) => { if (p in map) return map[p]; throw new Error('ENOENT'); };
+	assert.equal(availableMb(files({ '/sys/fs/cgroup/memory.max': '12884901888\n', '/sys/fs/cgroup/memory.current': '4294967296\n', '/proc/meminfo': 'MemAvailable: 99999999 kB\n' })), 8192);
+	assert.equal(availableMb(files({ '/sys/fs/cgroup/memory.max': '12884901888\n', '/sys/fs/cgroup/memory.current': '11811160064\n', '/sys/fs/cgroup/memory.stat': 'anon 1\ninactive_file 8589934592\n' })), 9216);
+	assert.equal(availableMb(files({ '/sys/fs/cgroup/memory.max': 'max\n', '/sys/fs/cgroup/memory.current': '1\n', '/proc/meminfo': 'MemAvailable: 2097152 kB\n' })), 2048);
+	assert.equal(availableMb(files({ '/proc/meminfo': 'MemAvailable: 1048576 kB\n' })), 1024);
+});
