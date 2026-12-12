@@ -703,7 +703,7 @@ test('options: an unknown model, a value starting with "-", an effort the model 
 
 test('a Duet session (title Duet-, or options.toolProfile duet-read-only) launches claude read-only; other sessions get none of those flags', async () => {
   const { DUET_ARGS } = require('../dock-chat-interact.cjs');
-  const noHooks = (argv) => argv.filter((a) => a === '--settings').length === 1 && JSON.stringify(JSON.parse(argv[argv.lastIndexOf('--settings') + 1])) === '{"disableAllHooks":true,"claudeMdExcludes":["**/*"],"autoMemoryEnabled":false}';
+  const noHooks = (argv) => argv.filter((a) => a === '--settings').length === 1 && JSON.stringify(JSON.parse(argv[argv.lastIndexOf('--settings') + 1])) === JSON.stringify(require('../dock-chat-interact.cjs').DUET_SETTINGS);
   const has = (argv) => { const i = argv.indexOf('--tools'); return i >= 0 && JSON.stringify(argv.slice(i, i + DUET_ARGS.length)) === JSON.stringify(DUET_ARGS) && noHooks(argv); };
   const flags = ['--tools', '--allowedTools', '--disallowedTools', '--mcp-config', '--strict-mcp-config', '--settings'];
   const byTitle = await turn({ script: SAY, dock: { message: { title: 'Duet-danu-20261203', options: { permissionMode: 'plan' } } } });
@@ -735,7 +735,11 @@ test('a Duet turn folds every --settings into one with hooks, CLAUDE.md and auto
   fs.writeFileSync(file, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'tok' } }));
   const own = duetSettingsArgs(['--settings', '{"fastMode":true}', '--settings', file], duet, file);
   assert.deepEqual(own, ['--settings', file]);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { fastMode: true, env: { CLAUDE_CODE_OAUTH_TOKEN: 'tok' }, ...DUET_SETTINGS });
+  const written = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual({ ...written, permissions: undefined }, { fastMode: true, env: { CLAUDE_CODE_OAUTH_TOKEN: 'tok' }, ...DUET_SETTINGS, permissions: undefined });
+  assert.ok(DUET_SETTINGS.permissions.deny.every((rule) => written.permissions.deny.includes(rule)));
+  assert.ok(written.permissions.deny.length > DUET_SETTINGS.permissions.deny.length);
+  assert.ok(written.permissions.deny.some((rule) => rule.includes('settings.json')));
 });
 
 test('options: the configured permissionMode is used when the message has none, and the model comes from system/init, not from a flag', async () => {
