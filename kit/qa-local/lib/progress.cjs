@@ -25,6 +25,7 @@ function create(runDir, { key, runId, startedAt, tcs, external, smoke = false, p
 		steps: STEPS.map(([id, label]) => ({ id, label, state: external && id === "stack" ? "skipped" : "pending" })),
 		tcs: tcs.map((t) => ({ id: String(t.id), title: t.title || "", ac: Array.isArray(t.ac) ? t.ac : [], state: "pending", seconds: null, video: null, note: null })),
 		preflight,
+		heals: [],
 		verdict: null,
 		rule: null,
 		counts: null,
@@ -66,6 +67,10 @@ function create(runDir, { key, runId, startedAt, tcs, external, smoke = false, p
 		nextRunning();
 		save();
 	};
+	const heal = (entry) => {
+		state.heals.push(entry);
+		save();
+	};
 	const done = (results) => {
 		const byId = new Map((results.tcs || []).map((t) => [String(t.id), t]));
 		for (const t of state.tcs) {
@@ -86,6 +91,7 @@ function create(runDir, { key, runId, startedAt, tcs, external, smoke = false, p
 		state.rule = results.verdict ? results.verdict.rule : null;
 		state.counts = results.counts || null;
 		if (results.followsFe) state.followsFe = results.followsFe;
+		if (results.partial) Object.assign(state, { partial: true, missingSpecs: results.missingSpecs });
 		state.error = results.infraError || null;
 		state.state = results.infraError ? "failed" : "done";
 		state.finishedAt = new Date().toISOString();
@@ -110,7 +116,7 @@ function create(runDir, { key, runId, startedAt, tcs, external, smoke = false, p
 		save();
 	};
 	save();
-	return { step, testsStarted, line, done, stopped, refused, state };
+	return { step, testsStarted, line, heal, done, stopped, refused, state };
 }
 
 module.exports = { create };

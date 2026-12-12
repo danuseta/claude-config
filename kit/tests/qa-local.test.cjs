@@ -352,3 +352,131 @@ test('preflight reads cgroup v2 memory first and falls back to /proc/meminfo', (
 	assert.equal(availableMb(files({ '/sys/fs/cgroup/memory.max': 'max\n', '/sys/fs/cgroup/memory.current': '1\n', '/proc/meminfo': 'MemAvailable: 2097152 kB\n' })), 2048);
 	assert.equal(availableMb(files({ '/proc/meminfo': 'MemAvailable: 1048576 kB\n' })), 1024);
 });
+
+const healLib = () => require('../qa-local/lib/heal.cjs');
+const tcRow = (id, qaStatus, error = null, kind = qaStatus === 'Passed' ? 'pass' : 'assertion') => ({ id, qaStatus, kind, error, ac: [1], finding: null, severity: null });
+const fakeVite = () => {
+	const vite = { up: false, restarts: 0 };
+	return { vite, svc: { check: async () => vite.up, restart: async () => { vite.restarts++; vite.up = true; } } };
+};
+
+test('heal: vite dies mid-run, the fake vite restarts, the TC runs again and passes, the heal is recorded', async () => {
+	const { heal } = healLib();
+	const { vite, svc } = fakeVite();
+	const recorded = [];
+	const reruns = [];
+	const out = await heal({
+		tcs: [tcRow('TC-01', 'Passed'), tcRow('TC-02', 'Blocked', 'page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5300/', 'environment')],
+		services: { vite: svc },
+		record: (h) => recorded.push(h),
+		env: {},
+		rerun: async (tc) => { reruns.push(tc.id); return tcRow(tc.id, 'Passed'); },
+	});
+	assert.equal(vite.restarts, 1);
+	assert.deepEqual(reruns, ['TC-02']);
+	assert.equal(out.tcs[1].qaStatus, 'Passed');
+	assert.equal(out.tcs[1].healed, true);
+	assert.equal(out.tcs[0].healed, undefined);
+	assert.equal(out.heals.length, 1);
+	assert.deepEqual({ tc: out.heals[0].tc, service: out.heals[0].service, ok: out.heals[0].ok }, { tc: 'TC-02', service: 'vite', ok: true });
+	assert.ok(out.heals[0].at);
+	assert.deepEqual(recorded, out.heals);
+});
+
+test('heal: a service that does not come back leaves the TC Blocked environment and stops healing', async () => {
+	const { heal } = healLib();
+	const dead = { check: async () => false, restart: async () => { throw new Error('spawn failed'); } };
+	let reran = 0;
+	const out = await heal({
+		tcs: [tcRow('TC-01', 'Failed', 'Error: connect ECONNREFUSED 127.0.0.1:6379'), tcRow('TC-02', 'Failed', 'net::ERR_CONNECTION_REFUSED')],
+		services: { redis: dead },
+		env: {},
+		rerun: async () => { reran++; return tcRow('TC-01', 'Passed'); },
+	});
+	assert.equal(reran, 0);
+	assert.equal(out.heals.length, 1);
+	assert.equal(out.heals[0].ok, false);
+	assert.equal(out.tcs[0].qaStatus, 'Blocked');
+	assert.equal(out.tcs[0].kind, 'environment');
+	assert.equal(out.tcs[0].finding, null);
+	assert.equal(out.tcs[1].qaStatus, 'Failed');
+});
+
+test('heal: at most 2 restarts per run, a product failure is never healed', async () => {
+	const { heal } = healLib();
+	let restarts = 0;
+	let down = true;
+	const svc = { check: async () => !down, restart: async () => { restarts++; down = false; } };
+	const out = await heal({
+		tcs: [tcRow('TC-01', 'Blocked', 'ECONNREFUSED', 'environment'), tcRow('TC-02', 'Failed', 'expect(locator).toHaveText Expected: a Received: b'), tcRow('TC-03', 'Blocked', 'ECONNREFUSED', 'environment'), tcRow('TC-04', 'Blocked', 'ECONNREFUSED', 'environment')],
+		services: { vite: svc },
+		env: {},
+		rerun: async (tc) => { down = true; return tcRow(tc.id, 'Blocked', 'ECONNREFUSED', 'environment'); },
+	});
+	assert.equal(restarts, 2);
+	assert.equal(out.heals.length, 2);
+	assert.equal(out.tcs[1].qaStatus, 'Failed');
+	assert.equal(out.tcs[3].qaStatus, 'Blocked');
+	assert.equal(out.tcs[3].healed, undefined);
+});
+
+test('heal: QA_AUTO_HEAL=0 turns healing off', async () => {
+	const { heal, enabled } = healLib();
+	assert.equal(enabled({ QA_AUTO_HEAL: '0' }), false);
+	assert.equal(enabled({}), true);
+	const { vite, svc } = fakeVite();
+	let reran = 0;
+	const tcs = [tcRow('TC-01', 'Blocked', 'net::ERR_CONNECTION_REFUSED', 'environment')];
+	const out = await heal({ tcs, services: { vite: svc }, env: { QA_AUTO_HEAL: '0' }, rerun: async () => { reran++; return null; } });
+	assert.equal(vite.restarts, 0);
+	assert.equal(reran, 0);
+	assert.deepEqual(out.heals, []);
+	assert.equal(out.tcs[0].qaStatus, 'Blocked');
+});
+
+test('partial: a TC without a spec marks the run partial and the verdict says so', () => {
+	const { partialInfo, applyPartial } = healLib();
+	const info = partialInfo([tcRow('TC-01', 'Passed'), { ...tcRow('TC-02', 'Blocked', null, 'missing'), kind: 'missing' }]);
+	assert.deepEqual(info, { partial: true, missingSpecs: ['TC-02'] });
+	const verdict = applyPartial({ prediction: 'LOLOS', reasons: ['1 TC Passed'] }, info);
+	assert.equal(verdict.partial, true);
+	assert.equal(verdict.prediction, 'LOLOS');
+	assert.match(verdict.reasons[0], /^Partial run: 1 TC without a spec \(TC-02\)/);
+	assert.deepEqual(partialInfo([tcRow('TC-01', 'Passed')]), { partial: false, missingSpecs: [] });
+	const whole = { prediction: 'LOLOS', reasons: ['ok'] };
+	assert.equal(applyPartial(whole, { partial: false, missingSpecs: [] }).partial, undefined);
+});
+
+test('flaky: a TC that passed and failed on the same commit is flaky; history is capped at 50 per TC', () => {
+	const { recordHistory, markFlaky, HISTORY_CAP } = healLib();
+	const dir = tmp('qa-local-flaky');
+	try {
+		const file = path.join(dir, 'tc-history.json');
+		recordHistory(file, [tcRow('TC-01', 'Passed'), tcRow('TC-02', 'Passed')], 'abc1234');
+		const history = recordHistory(file, [tcRow('TC-01', 'Failed', 'x'), tcRow('TC-02', 'Passed')], 'abc1234');
+		const tcs = markFlaky([tcRow('TC-01', 'Failed'), tcRow('TC-02', 'Passed')], history, 'abc1234');
+		assert.equal(tcs[0].flaky, true);
+		assert.equal(tcs[1].flaky, false);
+		const other = markFlaky([tcRow('TC-01', 'Failed')], history, 'def5678');
+		assert.equal(other[0].flaky, false);
+		let last;
+		for (let i = 0; i < HISTORY_CAP + 10; i++) last = recordHistory(file, [tcRow('TC-01', 'Passed')], `c${i}`);
+		assert.equal(last.filter((h) => h.tc === 'TC-01').length, 50);
+		assert.equal(last.filter((h) => h.tc === 'TC-02').length, 2);
+		assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))[0]).sort(), ['at', 'commit', 'status', 'tc']);
+	} finally { rmrf(dir); }
+});
+
+test('progress.json records heals and the partial flag', () => {
+	const progress = require('../qa-local/lib/progress.cjs');
+	const dir = tmp('qa-local-heal-progress');
+	try {
+		const p = progress.create(dir, { key: 'QRD-1001', runId: 'r1', startedAt: new Date().toISOString(), tcs: [{ id: 'TC-01' }], external: false });
+		p.heal({ tc: 'TC-01', service: 'vite', at: 'now', ok: true });
+		p.done({ tcs: [], verdict: { prediction: 'ESCALATED', rule: 'J-ESCALATED' }, counts: {}, partial: true, missingSpecs: ['TC-02'] });
+		const saved = JSON.parse(fs.readFileSync(path.join(dir, 'progress.json'), 'utf8'));
+		assert.deepEqual(saved.heals, [{ tc: 'TC-01', service: 'vite', at: 'now', ok: true }]);
+		assert.equal(saved.partial, true);
+		assert.deepEqual(saved.missingSpecs, ['TC-02']);
+	} finally { rmrf(dir); }
+});

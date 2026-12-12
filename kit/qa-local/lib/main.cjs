@@ -8,6 +8,7 @@ const { judge, acStatus, markSharedSetup } = require("./judge.cjs");
 const report = require("./report.cjs");
 const progress = require("./progress.cjs");
 const preflight = require("./preflight.cjs");
+const heal = require("./heal.cjs");
 const sandbox = require("./sandbox.cjs");
 const steward = require("./steward.cjs");
 const { freshenWorktree, runGit } = require("./freshen.cjs");
@@ -455,6 +456,25 @@ async function seedSandbox(ctx, dirs, sb) {
 	log(`sandbox slot ${sb.slot}: database ${sb.db} (${cloned || "copy state unknown"}); ${seeded.join("; ")}`);
 }
 
+function healServices(ctx, dirs, o) {
+	const up = (port) => () => stack.reachable("localhost", port, 1000);
+	const respawn = async (opts, wait) => {
+		const i = ctx.started.findIndex((p) => p.name === opts.name);
+		if (i >= 0) stack.stopOne(ctx.started[i]);
+		const proc = stack.start(opts);
+		if (i >= 0) ctx.started[i] = proc;
+		else ctx.started.push(proc);
+		stack.record(ctx.runDir, ctx.started);
+		await wait(proc);
+	};
+	const services = {};
+	for (const t of stack.serviceTargets(dirs.be.dir)) if (t.name === "MongoDB") services.mongo = { check: () => stack.reachable(t.host, t.port, 1000) };
+	if (o.redisOpts) services.redis = { check: up(o.redisPort), restart: () => respawn(o.redisOpts, async (p) => { for (let n = 0; n < 60 && !p.exited && !(await up(o.redisPort)()); n++) await new Promise((r) => setTimeout(r, 500)); }) };
+	services.be = { check: up(o.bePort), restart: () => respawn(o.beOpts, (p) => stack.waitHttp(`${o.beUrl}/`, p, { timeoutMs: BOOT_TIMEOUT_MS, ok: (s) => s < 500 })) };
+	services.vite = { check: up(o.fePort), restart: () => respawn(o.feOpts, (p) => stack.waitHttp(`${o.feUrl}/`, p, { timeoutMs: BOOT_TIMEOUT_MS, ok: (s) => s >= 200 && s < 400 })) };
+	return services;
+}
+
 async function bootStack(ctx, dirs, guard) {
 	const bases = KIT_PATHS.ticketPortBase || { be: 3200, fe: 5300 };
 	const sb = ctx.sandbox;
@@ -469,11 +489,13 @@ async function bootStack(ctx, dirs, guard) {
 		if (!(await stack.reachable(t.host, t.port))) throw new Error(`${t.name} at ${t.host}:${t.port} does not answer; start it (the workspace sidecar) and run again`);
 	}
 	let redisPort = null;
+	let redisOpts = null;
 	if (sb && sb.redis) {
 		redisPort = await stack.freePort(sb.redis.port, guard, [bePort, fePort], sandbox.PORT_STEP);
 		const redisDir = path.join(ctx.runDir, "redis");
 		fs.mkdirSync(redisDir, { recursive: true });
-		const redis = stack.start({ name: "redis", cwd: redisDir, bin: sb.redis.bin, args: sandbox.redisArgs(redisPort, redisDir), env: process.env, log: path.join(ctx.runDir, "logs", "redis.log"), port: redisPort, marker: "redis-server" });
+		redisOpts = { name: "redis", cwd: redisDir, bin: sb.redis.bin, args: sandbox.redisArgs(redisPort, redisDir), env: process.env, log: path.join(ctx.runDir, "logs", "redis.log"), port: redisPort, marker: "redis-server" };
+		const redis = stack.start(redisOpts);
 		ctx.started.push(redis);
 		stack.record(ctx.runDir, ctx.started);
 		const until = Date.now() + 30000;
@@ -491,14 +513,16 @@ async function bootStack(ctx, dirs, guard) {
 	const stubbed = process.env.QA_LOCAL_AI_STUB === "1" && fs.existsSync(preload);
 	const beArgs = stubbed ? ["tsx", "--require", preload, "src/core/app.ts"] : ["tsx", "src/core/app.ts"];
 	log(stubbed ? "backend AI: kit stub (QA_LOCAL_AI_STUB=1)" : "backend AI: real model, as on UAT");
-	const be = stack.start({ name: "be", cwd: dirs.be.dir, args: beArgs, env: stack.backendEnv(dirs.be.dir, bePort, sb ? sandbox.backendOverrides(sb, redisPort) : {}), log: path.join(ctx.runDir, "logs", "be.log"), port: bePort, marker: "tsx" });
+	const beOpts = { name: "be", cwd: dirs.be.dir, args: beArgs, env: stack.backendEnv(dirs.be.dir, bePort, sb ? sandbox.backendOverrides(sb, redisPort) : {}), log: path.join(ctx.runDir, "logs", "be.log"), port: bePort, marker: "tsx" };
+	const be = stack.start(beOpts);
 	ctx.started.push(be);
 	stack.record(ctx.runDir, ctx.started);
 	log(`backend started from ${dirs.be.dir} (pgid ${be.pgid})`);
 	const viteConfig = path.join(KIT, "vite.wt.config.mjs");
 	const feArgs = fs.existsSync(viteConfig) ? ["vite", "--config", viteConfig, "--port", String(fePort), "--strictPort"] : ["vite", "--port", String(fePort), "--strictPort"];
 	const feEnv = { ...process.env, VITE_QONFLO_API_URL: `http://localhost:${bePort}`, WT_VITE_CACHE: path.join(QA_LOCAL, ".cache", "vite", path.basename(dirs.fe.dir)) };
-	const fe = stack.start({ name: "fe", cwd: dirs.fe.dir, args: feArgs, env: feEnv, log: path.join(ctx.runDir, "logs", "fe.log"), port: fePort, marker: "vite" });
+	const feOpts = { name: "fe", cwd: dirs.fe.dir, args: feArgs, env: feEnv, log: path.join(ctx.runDir, "logs", "fe.log"), port: fePort, marker: "vite" };
+	const fe = stack.start(feOpts);
 	ctx.started.push(fe);
 	stack.record(ctx.runDir, ctx.started);
 	log(`frontend started from ${dirs.fe.dir} (pgid ${fe.pgid})`);
@@ -509,6 +533,7 @@ async function bootStack(ctx, dirs, guard) {
 		stack.waitHttp(`${feUrl}/`, fe, { timeoutMs: BOOT_TIMEOUT_MS, ok: (s) => s >= 200 && s < 400 }),
 	]);
 	log("stack answers");
+	ctx.services = healServices(ctx, dirs, { redisOpts, beOpts, feOpts, beUrl, feUrl, redisPort, bePort, fePort });
 	return { beUrl, feUrl, fePort };
 }
 
@@ -536,8 +561,8 @@ async function loginAll(ctx, users) {
 	return states;
 }
 
-async function runPlaywright(ctx) {
-	const reportFile = path.join(ctx.runDir, "pw-report.json");
+async function runPlaywright(ctx, only = null) {
+	const reportFile = path.join(ctx.runDir, only ? `pw-report-${only}.json` : "pw-report.json");
 	const env = {
 		...process.env,
 		NODE_PATH: [QA_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter),
@@ -554,18 +579,21 @@ async function runPlaywright(ctx) {
 		FORCE_COLOR: "0",
 		CI: "1",
 	};
-	log("playwright: workers=1, video on");
-	ctx.progress.testsStarted();
-	const r = await runChild(process.execPath, [PW_CLI, "test", "--config", path.join(QA_CODE, "playwright.config.ts")], {
+	log(only ? `playwright: again ${only}` : "playwright: workers=1, video on");
+	if (!only) ctx.progress.testsStarted();
+	const grep = only ? ["--grep", `\\b${only.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`] : [];
+	const r = await runChild(process.execPath, [PW_CLI, "test", "--config", path.join(QA_CODE, "playwright.config.ts"), ...grep], {
 		cwd: QA_LOCAL,
 		env,
-		logFile: path.join(ctx.runDir, "logs", "playwright.log"),
+		logFile: path.join(ctx.runDir, "logs", only ? `playwright-${only}.log` : "playwright.log"),
 		tee: true,
 		timeoutMs: PW_TIMEOUT_MS,
 		onSpawn: (c) => {
 			ctx.pwChild = c;
 		},
-		onLine: (l) => ctx.progress.line(l),
+		onLine: (l) => {
+			if (!only) ctx.progress.line(l);
+		},
 	});
 	let json = null;
 	try {
@@ -615,16 +643,24 @@ function installCleanup(ctx) {
 
 function finish(ctx) {
 	const acDoc = ctx.inputs.ac;
-	const tcs = ctx.pw ? report.collect(ctx.pw.json, ctx.runDir, acDoc) : [];
+	const tcs = ctx.tcs || [];
 	const infraError = ctx.infraError || (ctx.pw && ctx.pw.topErrors.length ? `Playwright errors outside tests: ${ctx.pw.topErrors.join(" | ").slice(0, 2000)}` : null);
 	const setup = markSharedSetup(tcs);
 	const acRows = acStatus(acDoc.ac, tcs);
-	const verdict = judge({ infraError, tcs, acRows, setup });
+	const partial = heal.partialInfo(tcs);
+	const verdict = heal.applyPartial(judge({ infraError, tcs, acRows, setup }), partial);
 	const part = (name, d) => {
 		const proc = ctx.started.find((p) => p.name === name);
 		const url = name === "be" ? ctx.urls && ctx.urls.beUrl : ctx.urls && ctx.urls.feUrl;
 		return { dir: d ? d.dir : null, how: d ? d.how : "external URL", ...report.gitInfo(d && fs.existsSync(d.dir) ? d.dir : null), port: proc ? proc.port : null, url: url || null, log: proc ? path.relative(ctx.runDir, proc.log) : null };
 	};
+	const stackInfo = { be: part("be", ctx.dirs && ctx.dirs.be), fe: part("fe", ctx.dirs && ctx.dirs.fe) };
+	const commit = [stackInfo.be.commit, stackInfo.fe.commit].filter(Boolean).join("+") || null;
+	if (commit && tcs.length) {
+		try {
+			heal.markFlaky(tcs, heal.recordHistory(path.join(QA_LOCAL, "runs", ctx.key, ".tc-history.json"), tcs, commit), commit);
+		} catch {}
+	}
 	const results = {
 		schema: "qonflo-qa-local/1",
 		key: ctx.key,
@@ -637,7 +673,9 @@ function finish(ctx) {
 		acSource: { file: path.relative(QA_LOCAL, path.join(ctx.inputs.dir, "ac.json")), fetchedAt: acDoc.fetchedAt || null, source: acDoc.source || null },
 		tcFile: ctx.inputs.tcFile ? path.relative(QA_LOCAL, ctx.inputs.tcFile) : null,
 		verdict,
-		stack: { mode: ctx.opts.noStack ? "external" : "started", be: part("be", ctx.dirs && ctx.dirs.be), fe: part("fe", ctx.dirs && ctx.dirs.fe), stopped: ctx.stopped || [], protectedPorts: [...ctx.guard] },
+		...(partial.partial ? partial : {}),
+		heals: ctx.heals || [],
+		stack: { mode: ctx.opts.noStack ? "external" : "started", ...stackInfo, stopped: ctx.stopped || [], protectedPorts: [...ctx.guard] },
 		users: ["local@test.com", "local2@test.com"],
 		counts: report.counts(tcs),
 		tcs,
@@ -726,7 +764,7 @@ async function main() {
 	const runDir = path.join(QA_LOCAL, "runs", key, stamp);
 	for (const d of ["logs", "videos", "auth"]) fs.mkdirSync(path.join(runDir, d), { recursive: true });
 	fs.chmodSync(path.join(runDir, "auth"), 0o700);
-	const ctx = { key, stamp, runDir, opts, inputs, dirs, guard, lockFile, sandbox: sb, sandboxInfo: {}, steward: stewardReport, started: [], startedAt: new Date().toISOString(), urls: external, states: null, pw: null, pwChild: null, infraError: null, stopped: null, cleaned: false };
+	const ctx = { key, stamp, runDir, tcs: null, heals: [], services: null, opts, inputs, dirs, guard, lockFile, sandbox: sb, sandboxInfo: {}, steward: stewardReport, started: [], startedAt: new Date().toISOString(), urls: external, states: null, pw: null, pwChild: null, infraError: null, stopped: null, cleaned: false };
 	ctx.progress = progress.create(runDir, { key, runId: stamp, startedAt: ctx.startedAt, tcs: inputs.ac.tcs, external: opts.noStack, smoke: opts.smoke, preflight: preflightResult });
 	installCleanup(ctx);
 	log(`run folder ${runDir}`);
@@ -740,6 +778,20 @@ async function main() {
 		ctx.states = await loginAll(ctx, users);
 		ctx.progress.step("login", "done");
 		ctx.pw = await runPlaywright(ctx);
+		ctx.tcs = report.collect(ctx.pw.json, ctx.runDir, ctx.inputs.ac);
+		if (ctx.services) {
+			const healed = await heal.heal({
+				tcs: ctx.tcs,
+				services: ctx.services,
+				record: (h) => ctx.progress.heal(h),
+				rerun: async (tc) => {
+					const again = await runPlaywright(ctx, tc.id);
+					return report.collect(again.json, ctx.runDir, ctx.inputs.ac).find((t) => t.id === tc.id && t.kind !== "missing") || null;
+				},
+			});
+			ctx.tcs = healed.tcs;
+			ctx.heals = healed.heals;
+		}
 		ctx.progress.step("tests", "done");
 	} catch (e) {
 		ctx.infraError = e.message;
