@@ -118,6 +118,7 @@ function summaryMd(r) {
 	lines.push(`**${r.key}**: TEST local round 1, status **${v.prediction}** (prediction, rule ${v.rule}). No Jira label, no transition, no Confluence row.`);
 	lines.push(`- ${["Passed", "Passed with Note", "Failed", "Blocked"].map(part).join(", ")}.`);
 	for (const x of v.reasons) lines.push(`- ${x}`);
+	if (r.heals && r.heals.length) lines.push(`- Auto-heal: ${r.heals.map((h) => `${h.tc} ${h.service} ${h.ok ? "restarted" : "did not come back"}`).join("; ")}.`);
 	lines.push(`- Rule: ${v.ruleText} Source: ${v.rulesSource}.`);
 	const vids = r.tcs.filter((t) => t.video).map((t) => t.video);
 	lines.push(`- Evidence: ${vids.length ? vids.join(", ") : "no video"}.`);
@@ -140,7 +141,7 @@ function summaryMd(r) {
 
 function write(runDir, results) {
 	const durationSec = Math.round((Date.parse(results.finishedAt) - Date.parse(results.startedAt)) / 1000) || 0;
-	results.tickets = [{ ticket: results.key, action: "TEST", round: 1, ticketStatus: results.verdict.prediction, counts: results.counts, flaky: 0, transition: "SKIP", reason: results.verdict.reasons.join("; ").slice(0, 1000), durationSec }];
+	results.tickets = [{ ticket: results.key, action: "TEST", round: 1, ticketStatus: results.verdict.prediction, counts: results.counts, flaky: results.tcs.filter((t) => t.flaky).length, transition: "SKIP", reason: results.verdict.reasons.join("; ").slice(0, 1000), durationSec }];
 	results.verdictIn = results.tcs.map((t) => (t.qaStatus === "Failed" ? { tc: t.id, status: t.qaStatus, finding: t.finding, severity: t.severity } : { tc: t.id, status: t.qaStatus }));
 	fs.writeFileSync(path.join(runDir, "results.json"), JSON.stringify(results, null, 2) + "\n");
 	fs.writeFileSync(path.join(runDir, "summary.md"), summaryMd(results));

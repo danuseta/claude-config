@@ -220,6 +220,13 @@ async function runInteractiveTurn(msg, cfg, opts, d) {
 			onTurnStart();
 			initEvent = o;
 			d.noteInit(o);
+			const foreign = interact.foreignMcpTools(o, msg);
+			if (foreign.length) {
+				log(`duet turn stopped: claude started with foreign MCP tools ${JSON.stringify(foreign).slice(0, 200)}`);
+				core.state.pending.push({ role: 'assistant', text: core.out(interact.duetStopText(foreign)), at: new Date().toISOString() });
+				core.post({ done: false, error: null }).catch(() => {});
+				d.killTree(child);
+			}
 			log(`turn model: ${String(o.model || 'unknown').slice(0, 60)}`);
 		}
 		core.onEvent(o);

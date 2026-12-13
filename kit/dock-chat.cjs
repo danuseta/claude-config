@@ -660,6 +660,12 @@ function turnCore(msg, cfg, opts) {
 		if (o.type === "system" && o.subtype === "init") {
 			learn(o.session_id);
 			if (typeof o.model === "string" && o.model) state.model = o.model;
+			const foreign = interact.foreignMcpTools(o, msg);
+			if (foreign.length) {
+				log(`duet turn stopped: claude started with foreign MCP tools ${JSON.stringify(foreign).slice(0, 200)}`);
+				state.pending.push({ role: "assistant", text: out(interact.duetStopText(foreign)), at: new Date().toISOString() });
+				if (child) killTree(child);
+			}
 			if (opts.gm && !gmInitOk(o)) {
 				state.gmRefused = true;
 				log(`gm turn stopped: claude started with tools ${JSON.stringify(o.tools).slice(0, 200)} and MCP ${JSON.stringify(o.mcp_servers || []).slice(0, 200)}`);

@@ -37,4 +37,4 @@ function freshenWorktree(dir, key, git = runGit) {
 	}
 }
 
-module.exports = { staleBy, freshenWorktree };
+module.exports = { staleBy, freshenWorktree, runGit };
