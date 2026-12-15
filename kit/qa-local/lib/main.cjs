@@ -7,6 +7,11 @@ const stack = require("./stack.cjs");
 const { judge, acStatus, markSharedSetup } = require("./judge.cjs");
 const report = require("./report.cjs");
 const progress = require("./progress.cjs");
+const preflight = require("./preflight.cjs");
+const heal = require("./heal.cjs");
+const sandbox = require("./sandbox.cjs");
+const steward = require("./steward.cjs");
+const { freshenWorktree, runGit } = require("./freshen.cjs");
 
 const { resolveLocalPaths } = require("./paths.cjs");
 
@@ -46,6 +51,7 @@ Inputs (written by an agent step first, see ${QA_CODE}/README.md):
 Options:
   --be <dir>        backend worktree (absolute, relative, or a folder name under ${PROJECTS})
   --fe <dir>        frontend worktree
+  --pair <KEY>      allow --be/--fe to point at the wt-<number> worktree of that other ticket (env QA_ALLOW_OTHER_WORKTREE=1 allows any)
                     default: ${PROJECTS}/wt-<number>*-be|fe when exactly one matches,
                     else the main clones as they are (no branch switch)
   --smoke           a trial run while the specs are still being written: results and progress carry
@@ -65,6 +71,10 @@ Users: local@test.com (QONFLO_PASS_FILE or ~/.qonflo-pass) and local2@test.com
 Exit codes: 0 LOLOS, 1 REVISION, 2 missing input or refused, 3 ESCALATED,
 4 ESCALATED because the stack, login or Playwright failed, 5 busy: a run of the same ticket or
 worktree is active, or QA_LOCAL_MAX_RUNS (default 1) runs are; wait and run it again.
+
+QA_SANDBOX_SLOT=<1-${sandbox.MAX_SLOT}> runs in a sandbox: ports base + 10*n, MongoDB database <MONGO_CONN_DBNAME>_qa_s<n>,
+its own redis-server on 6379 + 10*n, and the lock .run.lock.s<n>, so runs in different slots go on together.
+See ${QA_CODE}/README.md ("Sandbox slots").
 `;
 
 class UsageError extends Error {}
@@ -87,7 +97,7 @@ function fail(code, msg) {
 }
 
 function parseArgs(argv) {
-	const o = { key: null, be: null, fe: null, feStatus: null, keepStack: false, noStack: false, beUrl: null, feUrl: null, help: false, stop: null, triageStop: null, smoke: false };
+	const o = { key: null, be: null, fe: null, pair: null, feStatus: null, keepStack: false, noStack: false, beUrl: null, feUrl: null, help: false, stop: null, triageStop: null, smoke: false };
 	const value = (i, name) => {
 		if (i >= argv.length || argv[i].startsWith("--")) throw new UsageError(`${name} needs a value`);
 		return argv[i];
@@ -97,6 +107,7 @@ function parseArgs(argv) {
 		if (a === "-h" || a === "--help") o.help = true;
 		else if (a === "--be") o.be = value(++i, a);
 		else if (a === "--fe") o.fe = value(++i, a);
+		else if (a === "--pair") o.pair = value(++i, a);
 		else if (a === "--be-url") o.beUrl = value(++i, a);
 		else if (a === "--fe-url") o.feUrl = value(++i, a);
 		else if (a === "--fe-status") o.feStatus = value(++i, a);
@@ -181,6 +192,11 @@ function resolveDir(flag, key, suffix, main) {
 function preflightStack(key, opts) {
 	const be = resolveDir(opts.be, key, "be", MAIN_BE);
 	const fe = resolveDir(opts.fe, key, "fe", MAIN_FE);
+	for (const d of [be, fe]) {
+		if (!d.how.startsWith("worktree") || !fs.existsSync(d.dir)) continue;
+		const moved = freshenWorktree(d.dir, key);
+		if (moved) log(`${path.basename(d.dir)}: ${moved}`);
+	}
 	const problems = [];
 	for (const [part, d, entry] of [["backend", be, "src/core/app.ts"], ["frontend", fe, "package.json"]]) {
 		if (!fs.existsSync(d.dir)) problems.push(`${part} dir ${d.dir} does not exist`);
@@ -193,6 +209,17 @@ function preflightStack(key, opts) {
 	if (problems.length) fail(EXIT.INPUT, problems.join("\n"));
 	for (const d of [be, fe]) if (d.how.startsWith("main clone")) log(`warning: ${d.dir} used as it is (${d.how})`);
 	return { be, fe };
+}
+
+function refusePreflight(key, inputs, opts, result, lockFile) {
+	const stamp = utcStamp();
+	const runDir = path.join(QA_LOCAL, "runs", key, stamp);
+	fs.mkdirSync(runDir, { recursive: true });
+	const reason = preflight.refusal(result);
+	progress.create(runDir, { key, runId: stamp, startedAt: new Date().toISOString(), tcs: inputs.ac.tcs, external: false, smoke: opts.smoke, preflight: result }).refused(reason);
+	releaseLock(lockFile);
+	log(`run folder ${runDir}`);
+	fail(EXIT.INPUT, `preflight refused, no test ran and this is not a QA verdict:\n${reason}`);
 }
 
 function preflightExternal(opts, guard) {
@@ -235,19 +262,42 @@ function readLock(file) {
 	}
 }
 
+function writeLock(file, body) {
+	if (fs.existsSync(file) && !readLock(file)) fs.rmSync(file, { force: true });
+	try {
+		fs.writeFileSync(file, JSON.stringify(body) + "\n", { flag: "wx" });
+		return true;
+	} catch (e) {
+		if (e.code !== "EEXIST") throw e;
+		return false;
+	}
+}
+
 /**
  * One of MAX_RUNS slots (.run.lock.<n>), never two runs of one ticket and never two stacks on the same worktree.
  * The old single .run.lock of an older binary still counts as slot 1 while its run lives.
+ * With a sandbox (QA_SANDBOX_SLOT) the lock is .run.lock.s<n>: runs in other slots go on, because they share no MongoDB
+ * database and no Redis. A sandbox that falls back to the shared sidecars (sb.shared) runs alone.
  */
-function acquireLock(key, dirs = null) {
-	const used = [path.join(QA_LOCAL, ".run.lock"), ...Array.from({ length: 4 }, (_, i) => path.join(QA_LOCAL, `.run.lock.${i + 1}`))]
-		.map((file) => ({ file, cur: readLock(file) }))
-		.filter((x) => x.cur);
+function acquireLock(key, dirs = null, sb = null) {
+	const files = [path.join(QA_LOCAL, ".run.lock"), ...Array.from({ length: 4 }, (_, i) => path.join(QA_LOCAL, `.run.lock.${i + 1}`)), ...Array.from({ length: sandbox.MAX_SLOT }, (_, i) => path.join(QA_LOCAL, sandbox.lockName(i + 1)))];
+	const used = files.map((file) => ({ file, cur: readLock(file) })).filter((x) => x.cur);
 	const same = used.find((x) => x.cur.key === key);
 	if (same) fail(EXIT.BUSY, `a run of ${key} is already active (pid ${same.cur.pid})`);
 	const mine = dirs ? [dirs.be.dir, dirs.fe.dir] : [];
 	const shared = used.find((x) => mine.some((d) => [x.cur.be, x.cur.fe].includes(d)));
 	if (shared) fail(EXIT.BUSY, `another run is active on the same worktree: ${shared.cur.key} (pid ${shared.cur.pid}); wait for it`);
+	const body = { pid: process.pid, key, be: mine[0] || null, fe: mine[1] || null, at: new Date().toISOString() };
+	const alone = used.find((x) => x.cur.sandbox && x.cur.sharedSidecars);
+	if (alone) fail(EXIT.BUSY, `${alone.cur.key} (sandbox slot ${alone.cur.sandbox}) runs on the shared MongoDB or Redis and runs alone; wait for it`);
+	if (sb) {
+		const sharing = sb.shared && sb.shared.length;
+		if (sharing && used.length) fail(EXIT.BUSY, `sandbox slot ${sb.slot} has to share ${sb.shared.join(" and ")}, so it runs alone; active: ${used.map((x) => x.cur.key).join(", ")}`);
+		const file = path.join(QA_LOCAL, sandbox.lockName(sb.slot));
+		if (writeLock(file, { ...body, slot: sb.slot, sandbox: sb.slot, sharedSidecars: Boolean(sharing) })) return { file, slot: sb.slot, sandbox: sb.slot };
+		const cur = readLock(file);
+		fail(EXIT.BUSY, `sandbox slot ${sb.slot} is in use${cur ? ` by ${cur.key} (pid ${cur.pid})` : ""}; wait for it`);
+	}
 	const legacy = used.some((x) => path.basename(x.file) === ".run.lock");
 	for (let slot = legacy ? 2 : 1; slot <= MAX_RUNS; slot++) {
 		const file = path.join(QA_LOCAL, `.run.lock.${slot}`);
@@ -259,7 +309,7 @@ function acquireLock(key, dirs = null) {
 			if (e.code !== "EEXIST") throw e;
 		}
 	}
-	fail(EXIT.BUSY, `${MAX_RUNS} runs are active (${used.map((x) => x.cur.key).join(", ")}); at most ${MAX_RUNS} at a time`);
+	fail(EXIT.BUSY, `${MAX_RUNS} runs are active (${used.filter((x) => !x.cur.sandbox).map((x) => x.cur.key).join(", ")}); at most ${MAX_RUNS} at a time`);
 }
 
 function releaseLock(lock) {
@@ -279,7 +329,7 @@ function triageStop(key, opts) {
 	if (feKey && !/^[A-Z][A-Z0-9]*-\d+$/.test(feKey)) fail(EXIT.INPUT, `--fe "${opts.fe}" with --triage-stop must be the FE ticket key, like QRD-1582`);
 	if (opts.feStatus && !feKey) fail(EXIT.INPUT, "--fe-status needs --fe <FE-KEY>");
 	const followsFe = feKey ? { key: feKey, status: opts.feStatus && opts.feStatus.trim() ? opts.feStatus.trim() : null } : null;
-	const lockFile = acquireLock(key);
+	const lockFile = acquireLock(key, null, opts.slot ? { slot: opts.slot, shared: [] } : null);
 	try {
 		const startedAt = new Date().toISOString();
 		const stamp = utcStamp();
@@ -384,31 +434,95 @@ function runChild(cmd, args, { cwd, env, logFile, tee, timeoutMs, onSpawn, onLin
 	});
 }
 
+/**
+ * The sandbox database starts as a copy of the backend's own database (kept between runs; QA_SANDBOX_RESET=1 copies it
+ * again), then gets the kit's one seed step: the local subscription of login-state.cjs, for both test users.
+ */
+async function seedSandbox(ctx, dirs, sb) {
+	const conn = stack.readEnvFile(path.join(dirs.be.dir, ".env")).MONGO_CONN_STRING;
+	const logFile = path.join(ctx.runDir, "logs", "sandbox-seed.log");
+	const env = { ...process.env, SRC_DB: sb.baseDb, DST_DB: sb.db, RESET: process.env.QA_SANDBOX_RESET === "1" ? "1" : "0" };
+	let cloned = null;
+	const r = await runChild(sb.mongosh, ["--quiet", conn, "--eval", sandbox.CLONE_SCRIPT], { cwd: ctx.runDir, env, logFile, tee: false, timeoutMs: Number(process.env.QA_SANDBOX_SEED_TIMEOUT_MS || 900000), onLine: (l) => { if (/^(cloned|kept) /.test(l)) cloned = l.trim(); } });
+	if (r.code !== 0) throw new Error(`sandbox database ${sb.db} could not be copied from ${sb.baseDb} (exit ${r.code}${r.timedOut ? ", timed out" : ""}); see logs/sandbox-seed.log`);
+	const { SEED_SCRIPT } = require(path.join(KIT, "login-state.cjs"));
+	const seeded = [];
+	for (const email of ["local@test.com", "local2@test.com"]) {
+		let line = null;
+		await runChild(sb.mongosh, ["--quiet", conn, "--eval", SEED_SCRIPT], { cwd: ctx.runDir, env: { ...process.env, SEED_DB: sb.db, SEED_EMAIL: email }, logFile, tee: false, timeoutMs: 30000, onLine: (l) => { if (l.trim()) line = l.trim(); } });
+		seeded.push(`${email}: subscription ${line || "unknown"}`);
+	}
+	Object.assign(ctx.sandboxInfo, { copy: cloned, seeded });
+	log(`sandbox slot ${sb.slot}: database ${sb.db} (${cloned || "copy state unknown"}); ${seeded.join("; ")}`);
+}
+
+function healServices(ctx, dirs, o) {
+	const up = (port) => () => stack.reachable("localhost", port, 1000);
+	const respawn = async (opts, wait) => {
+		const i = ctx.started.findIndex((p) => p.name === opts.name);
+		if (i >= 0) stack.stopOne(ctx.started[i]);
+		const proc = stack.start(opts);
+		if (i >= 0) ctx.started[i] = proc;
+		else ctx.started.push(proc);
+		stack.record(ctx.runDir, ctx.started);
+		await wait(proc);
+	};
+	const services = {};
+	for (const t of stack.serviceTargets(dirs.be.dir)) if (t.name === "MongoDB") services.mongo = { check: () => stack.reachable(t.host, t.port, 1000) };
+	if (o.redisOpts) services.redis = { check: up(o.redisPort), restart: () => respawn(o.redisOpts, async (p) => { for (let n = 0; n < 60 && !p.exited && !(await up(o.redisPort)()); n++) await new Promise((r) => setTimeout(r, 500)); }) };
+	services.be = { check: up(o.bePort), restart: () => respawn(o.beOpts, (p) => stack.waitHttp(`${o.beUrl}/`, p, { timeoutMs: BOOT_TIMEOUT_MS, ok: (s) => s < 500 })) };
+	services.vite = { check: up(o.fePort), restart: () => respawn(o.feOpts, (p) => stack.waitHttp(`${o.feUrl}/`, p, { timeoutMs: BOOT_TIMEOUT_MS, ok: (s) => s >= 200 && s < 400 })) };
+	return services;
+}
+
 async function bootStack(ctx, dirs, guard) {
 	const bases = KIT_PATHS.ticketPortBase || { be: 3200, fe: 5300 };
+	const sb = ctx.sandbox;
 	const offset = ((ctx.lockFile && ctx.lockFile.slot) || 1) * 50 - 50;
-	const bePort = await stack.freePort(Math.max(3200, Number(bases.be) || 3200) + offset, guard);
-	const fePort = await stack.freePort(Math.max(5300, Number(bases.fe) || 5300) + offset, guard, [bePort]);
+	const bePort = await stack.freePort(sb ? sb.ports.be : Math.max(3200, Number(bases.be) || 3200) + offset, guard, [], sb ? sandbox.PORT_STEP : 200);
+	const fePort = await stack.freePort(sb ? sb.ports.fe : Math.max(5300, Number(bases.fe) || 5300) + offset, guard, [bePort], sb ? sandbox.PORT_STEP : 200);
 	for (const p of [bePort, fePort]) if (guard.has(String(p))) throw new Error(`refused protected port ${p}`);
 	log(`ports: backend ${bePort}, frontend ${fePort}`);
 	// A dead MongoDB or Redis sidecar turns every test case into Blocked; say so before the stack starts.
 	for (const t of stack.serviceTargets(dirs.be.dir)) {
+		if (sb && sb.redis && t.name === "Redis") continue;
 		if (!(await stack.reachable(t.host, t.port))) throw new Error(`${t.name} at ${t.host}:${t.port} does not answer; start it (the workspace sidecar) and run again`);
 	}
+	let redisPort = null;
+	let redisOpts = null;
+	if (sb && sb.redis) {
+		redisPort = await stack.freePort(sb.redis.port, guard, [bePort, fePort], sandbox.PORT_STEP);
+		const redisDir = path.join(ctx.runDir, "redis");
+		fs.mkdirSync(redisDir, { recursive: true });
+		redisOpts = { name: "redis", cwd: redisDir, bin: sb.redis.bin, args: sandbox.redisArgs(redisPort, redisDir), env: process.env, log: path.join(ctx.runDir, "logs", "redis.log"), port: redisPort, marker: "redis-server" };
+		const redis = stack.start(redisOpts);
+		ctx.started.push(redis);
+		stack.record(ctx.runDir, ctx.started);
+		const until = Date.now() + 30000;
+		while (!(await stack.reachable("127.0.0.1", redisPort, 1000))) {
+			if (redis.exited || Date.now() > until) throw new Error(`sandbox Redis on ${redisPort} did not start; see logs/redis.log`);
+			await new Promise((r) => setTimeout(r, 500));
+		}
+		ctx.sandboxInfo.redisPort = redisPort;
+		log(`sandbox slot ${sb.slot}: own Redis on 127.0.0.1:${redisPort}`);
+	}
+	if (sb && sb.db && sb.db !== sb.baseDb) await seedSandbox(ctx, dirs, sb);
 	// QA local predicts QA UAT, and UAT runs the real model, so the backend runs without the kit's AI stub here.
 	// QA_LOCAL_AI_STUB=1 brings the stub back (no model calls, agent runs never happen).
 	const preload = path.join(KIT, "ai-preload.cjs");
 	const stubbed = process.env.QA_LOCAL_AI_STUB === "1" && fs.existsSync(preload);
 	const beArgs = stubbed ? ["tsx", "--require", preload, "src/core/app.ts"] : ["tsx", "src/core/app.ts"];
 	log(stubbed ? "backend AI: kit stub (QA_LOCAL_AI_STUB=1)" : "backend AI: real model, as on UAT");
-	const be = stack.start({ name: "be", cwd: dirs.be.dir, args: beArgs, env: stack.backendEnv(dirs.be.dir, bePort), log: path.join(ctx.runDir, "logs", "be.log"), port: bePort, marker: "tsx" });
+	const beOpts = { name: "be", cwd: dirs.be.dir, args: beArgs, env: stack.backendEnv(dirs.be.dir, bePort, sb ? sandbox.backendOverrides(sb, redisPort) : {}), log: path.join(ctx.runDir, "logs", "be.log"), port: bePort, marker: "tsx" };
+	const be = stack.start(beOpts);
 	ctx.started.push(be);
 	stack.record(ctx.runDir, ctx.started);
 	log(`backend started from ${dirs.be.dir} (pgid ${be.pgid})`);
 	const viteConfig = path.join(KIT, "vite.wt.config.mjs");
 	const feArgs = fs.existsSync(viteConfig) ? ["vite", "--config", viteConfig, "--port", String(fePort), "--strictPort"] : ["vite", "--port", String(fePort), "--strictPort"];
 	const feEnv = { ...process.env, VITE_QONFLO_API_URL: `http://localhost:${bePort}`, WT_VITE_CACHE: path.join(QA_LOCAL, ".cache", "vite", path.basename(dirs.fe.dir)) };
-	const fe = stack.start({ name: "fe", cwd: dirs.fe.dir, args: feArgs, env: feEnv, log: path.join(ctx.runDir, "logs", "fe.log"), port: fePort, marker: "vite" });
+	const feOpts = { name: "fe", cwd: dirs.fe.dir, args: feArgs, env: feEnv, log: path.join(ctx.runDir, "logs", "fe.log"), port: fePort, marker: "vite" };
+	const fe = stack.start(feOpts);
 	ctx.started.push(fe);
 	stack.record(ctx.runDir, ctx.started);
 	log(`frontend started from ${dirs.fe.dir} (pgid ${fe.pgid})`);
@@ -419,6 +533,7 @@ async function bootStack(ctx, dirs, guard) {
 		stack.waitHttp(`${feUrl}/`, fe, { timeoutMs: BOOT_TIMEOUT_MS, ok: (s) => s >= 200 && s < 400 }),
 	]);
 	log("stack answers");
+	ctx.services = healServices(ctx, dirs, { redisOpts, beOpts, feOpts, beUrl, feUrl, redisPort, bePort, fePort });
 	return { beUrl, feUrl, fePort };
 }
 
@@ -446,8 +561,8 @@ async function loginAll(ctx, users) {
 	return states;
 }
 
-async function runPlaywright(ctx) {
-	const reportFile = path.join(ctx.runDir, "pw-report.json");
+async function runPlaywright(ctx, only = null, ids = []) {
+	const reportFile = path.join(ctx.runDir, only ? `pw-report-${only}.json` : "pw-report.json");
 	const env = {
 		...process.env,
 		NODE_PATH: [QA_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter),
@@ -457,23 +572,28 @@ async function runPlaywright(ctx) {
 		QA_REPORT_FILE: reportFile,
 		QA_FE_URL: ctx.urls.feUrl,
 		QA_BE_URL: ctx.urls.beUrl,
+		QA_BE_DIR: ctx.dirs ? ctx.dirs.be.dir : "",
+		QA_FE_DIR: ctx.dirs ? ctx.dirs.fe.dir : "",
 		QA_STATE_LOCAL: ctx.states.local,
 		QA_STATE_LOCAL2: ctx.states.local2,
 		FORCE_COLOR: "0",
 		CI: "1",
 	};
-	log("playwright: workers=1, video on");
-	ctx.progress.testsStarted();
-	const r = await runChild(process.execPath, [PW_CLI, "test", "--config", path.join(QA_CODE, "playwright.config.ts")], {
+	log(only ? `playwright: again ${only}` : "playwright: workers=1, video on");
+	if (!only) ctx.progress.testsStarted();
+	const grep = only ? heal.rerunFlags(ids, ctx.runDir, only) : [];
+	const r = await runChild(process.execPath, [PW_CLI, "test", "--config", path.join(QA_CODE, "playwright.config.ts"), ...grep], {
 		cwd: QA_LOCAL,
 		env,
-		logFile: path.join(ctx.runDir, "logs", "playwright.log"),
+		logFile: path.join(ctx.runDir, "logs", only ? `playwright-${only}.log` : "playwright.log"),
 		tee: true,
 		timeoutMs: PW_TIMEOUT_MS,
 		onSpawn: (c) => {
 			ctx.pwChild = c;
 		},
-		onLine: (l) => ctx.progress.line(l),
+		onLine: (l) => {
+			if (!only) ctx.progress.line(l);
+		},
 	});
 	let json = null;
 	try {
@@ -523,16 +643,24 @@ function installCleanup(ctx) {
 
 function finish(ctx) {
 	const acDoc = ctx.inputs.ac;
-	const tcs = ctx.pw ? report.collect(ctx.pw.json, ctx.runDir, acDoc) : [];
+	const tcs = ctx.tcs || [];
 	const infraError = ctx.infraError || (ctx.pw && ctx.pw.topErrors.length ? `Playwright errors outside tests: ${ctx.pw.topErrors.join(" | ").slice(0, 2000)}` : null);
 	const setup = markSharedSetup(tcs);
 	const acRows = acStatus(acDoc.ac, tcs);
-	const verdict = judge({ infraError, tcs, acRows, setup });
+	const partial = heal.partialInfo(tcs);
+	const verdict = heal.applyPartial(judge({ infraError, tcs, acRows, setup }), partial);
 	const part = (name, d) => {
 		const proc = ctx.started.find((p) => p.name === name);
 		const url = name === "be" ? ctx.urls && ctx.urls.beUrl : ctx.urls && ctx.urls.feUrl;
 		return { dir: d ? d.dir : null, how: d ? d.how : "external URL", ...report.gitInfo(d && fs.existsSync(d.dir) ? d.dir : null), port: proc ? proc.port : null, url: url || null, log: proc ? path.relative(ctx.runDir, proc.log) : null };
 	};
+	const stackInfo = { be: part("be", ctx.dirs && ctx.dirs.be), fe: part("fe", ctx.dirs && ctx.dirs.fe) };
+	const commit = [stackInfo.be.commit, stackInfo.fe.commit].filter(Boolean).join("+") || null;
+	if (commit && tcs.length) {
+		try {
+			heal.markFlaky(tcs, heal.recordHistory(path.join(QA_LOCAL, "runs", ctx.key, ".tc-history.json"), tcs, commit), commit);
+		} catch {}
+	}
 	const results = {
 		schema: "qonflo-qa-local/1",
 		key: ctx.key,
@@ -545,11 +673,15 @@ function finish(ctx) {
 		acSource: { file: path.relative(QA_LOCAL, path.join(ctx.inputs.dir, "ac.json")), fetchedAt: acDoc.fetchedAt || null, source: acDoc.source || null },
 		tcFile: ctx.inputs.tcFile ? path.relative(QA_LOCAL, ctx.inputs.tcFile) : null,
 		verdict,
-		stack: { mode: ctx.opts.noStack ? "external" : "started", be: part("be", ctx.dirs && ctx.dirs.be), fe: part("fe", ctx.dirs && ctx.dirs.fe), stopped: ctx.stopped || [], protectedPorts: [...ctx.guard] },
+		...(partial.partial ? partial : {}),
+		heals: ctx.heals || [],
+		stack: { mode: ctx.opts.noStack ? "external" : "started", ...stackInfo, stopped: ctx.stopped || [], protectedPorts: [...ctx.guard] },
 		users: ["local@test.com", "local2@test.com"],
 		counts: report.counts(tcs),
 		tcs,
 		ac: acRows,
+		...(ctx.sandbox ? { sandbox: { slot: ctx.sandbox.slot, database: ctx.sandbox.db, redisPort: ctx.sandboxInfo.redisPort || null, shared: ctx.sandbox.shared, ...ctx.sandboxInfo } } : {}),
+		steward: ctx.steward,
 		infraError,
 		playwright: ctx.pw ? { exitCode: ctx.pw.code, timedOut: ctx.pw.timedOut } : null,
 	};
@@ -580,6 +712,11 @@ async function main() {
 	if (opts.noStack && (opts.be || opts.fe || opts.keepStack)) fail(EXIT.INPUT, "--no-stack does not take --be, --fe or --keep-stack");
 	if (opts.feStatus && !opts.triageStop) fail(EXIT.INPUT, "--fe-status works only with --triage-stop");
 	if (opts.smoke && opts.triageStop) fail(EXIT.INPUT, "--smoke does not go with --triage-stop");
+	try {
+		opts.slot = sandbox.parseSlot(process.env.QA_SANDBOX_SLOT);
+	} catch (e) {
+		fail(EXIT.INPUT, e.message);
+	}
 	if (opts.triageStop) return triageStop(key, opts);
 	const inputs = loadInputs(key);
 	if (!fs.existsSync(PW_CLI)) fail(EXIT.INPUT, `no Playwright runner at ${PW_CLI}; it looks in ~/qa/node_modules and ~/.claude/kit/qa-local/node_modules; run ccfg update (or personalize.sh --only=qa) again`);
@@ -588,13 +725,47 @@ async function main() {
 	const guard = stack.protectedPorts(KIT_PATHS.protectedPorts || []);
 	const external = opts.noStack ? preflightExternal(opts, guard) : null;
 	const dirs = opts.noStack ? null : preflightStack(key, opts);
-	const lockFile = acquireLock(key, dirs);
+	let sb = null;
+	if (opts.slot && dirs) {
+		const baseDb = stack.readEnvFile(path.join(dirs.be.dir, ".env")).MONGO_CONN_DBNAME;
+		if (!baseDb) fail(EXIT.INPUT, `QA_SANDBOX_SLOT=${opts.slot}: ${path.join(dirs.be.dir, ".env")} has no MONGO_CONN_DBNAME to name the sandbox database after`);
+		sb = sandbox.plan({ slot: opts.slot, baseDb, bases: KIT_PATHS.ticketPortBase, redisBin: process.env.QA_SANDBOX_REDIS_SERVER || sandbox.findBin("redis-server"), mongoshBin: sandbox.findBin("mongosh") });
+		for (const s of sb.shared) log(`warning: sandbox slot ${sb.slot} shares the workspace ${s}; this run waits for every other run`);
+	} else if (opts.slot) log(`sandbox slot ${opts.slot}: --no-stack tests a stack this command did not start, so only the slot lock applies`);
+	const lockFile = acquireLock(key, dirs, sb || (opts.slot ? { slot: opts.slot, shared: [] } : null));
+	let preflightResult = null;
+	if (dirs) {
+		const bases = KIT_PATHS.ticketPortBase || { be: 3200, fe: 5300 };
+		const span = sb ? sandbox.PORT_STEP : 200;
+		preflightResult = await preflight.run({
+			key,
+			dirs: [{ part: "backend", ...dirs.be }, { part: "frontend", ...dirs.fe }],
+			ports: [
+				{ name: "backend", base: sb ? sb.ports.be : Math.max(3200, Number(bases.be) || 3200), span },
+				{ name: "frontend", base: sb ? sb.ports.fe : Math.max(5300, Number(bases.fe) || 5300), span },
+			],
+			git: runGit,
+			pair: opts.pair,
+			freePort: (base, portSpan) => stack.freePort(base, guard, [], portSpan),
+		});
+		for (const c of preflightResult.checks) if (c.state === "ok") log(`preflight: ${c.detail}`);
+		if (!preflightResult.ok) {
+			return refusePreflight(key, inputs, opts, preflightResult, lockFile);
+		}
+	}
+	let stewardReport;
+	try {
+		stewardReport = steward.check({ dir: inputs.dir, key, ac: inputs.ac, tcFile: inputs.tcFile, projects: PROJECTS });
+	} catch (e) {
+		stewardReport = { warnings: [`the steward check itself failed: ${e.message}`] };
+	}
+	for (const w of stewardReport.warnings) log(`steward: ${w}`);
 	const stamp = utcStamp();
 	const runDir = path.join(QA_LOCAL, "runs", key, stamp);
 	for (const d of ["logs", "videos", "auth"]) fs.mkdirSync(path.join(runDir, d), { recursive: true });
 	fs.chmodSync(path.join(runDir, "auth"), 0o700);
-	const ctx = { key, stamp, runDir, opts, inputs, dirs, guard, lockFile, started: [], startedAt: new Date().toISOString(), urls: external, states: null, pw: null, pwChild: null, infraError: null, stopped: null, cleaned: false };
-	ctx.progress = progress.create(runDir, { key, runId: stamp, startedAt: ctx.startedAt, tcs: inputs.ac.tcs, external: opts.noStack, smoke: opts.smoke });
+	const ctx = { key, stamp, runDir, tcs: null, heals: [], services: null, opts, inputs, dirs, guard, lockFile, sandbox: sb, sandboxInfo: {}, steward: stewardReport, started: [], startedAt: new Date().toISOString(), urls: external, states: null, pw: null, pwChild: null, infraError: null, stopped: null, cleaned: false };
+	ctx.progress = progress.create(runDir, { key, runId: stamp, startedAt: ctx.startedAt, tcs: inputs.ac.tcs, external: opts.noStack, smoke: opts.smoke, preflight: preflightResult });
 	installCleanup(ctx);
 	log(`run folder ${runDir}`);
 	try {
@@ -607,6 +778,33 @@ async function main() {
 		ctx.states = await loginAll(ctx, users);
 		ctx.progress.step("login", "done");
 		ctx.pw = await runPlaywright(ctx);
+		ctx.tcs = report.collect(ctx.pw.json, ctx.runDir, ctx.inputs.ac);
+		if (ctx.services) {
+			let rounds = 0;
+			try {
+				const healed = await heal.heal({
+					tcs: ctx.tcs,
+					services: ctx.services,
+					record: (h) => {
+						ctx.heals.push(h);
+						ctx.progress.heal(h);
+					},
+					rerun: async (ids, { restarted }) => {
+						try {
+							if (restarted.some((name) => name === "redis" || name === "be")) ctx.states = await loginAll(ctx, users);
+							const again = await runPlaywright(ctx, `heal-${++rounds}`, ids);
+							return report.collect(again.json, ctx.runDir, ctx.inputs.ac).filter((t) => ids.includes(t.id) && t.kind !== "missing");
+						} catch (e) {
+							log(`heal rerun failed: ${e.message}`);
+							return null;
+						}
+					},
+				});
+				ctx.tcs = healed.tcs;
+			} catch (e) {
+				log(`heal failed: ${e.message}`);
+			}
+		}
 		ctx.progress.step("tests", "done");
 	} catch (e) {
 		ctx.infraError = e.message;

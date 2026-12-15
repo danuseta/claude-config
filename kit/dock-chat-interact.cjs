@@ -285,6 +285,67 @@ function optionArgs(options, { catalog, modes = MODES, log = () => {} }) {
 	return out;
 }
 
+// A Duet session (title "Duet-<dev>-<YYYYMMDD>", or options.toolProfile 'duet-read-only') may only read. --tools is the hard limit: the
+// allow and deny lists alone leave Skill, Workflow, CronCreate and similar tools loaded. No MCP server starts.
+const DUET_PROFILE = 'duet-read-only';
+const DUET_ARGS = Object.freeze(['--tools', 'Read,Grep,Glob', '--allowedTools', 'Read,Grep,Glob', '--disallowedTools', 'Bash,PowerShell,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,Agent,mcp__*', '--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config']);
+const DUET_MCP_SERVER = 'dock-duet';
+const DUET_MCP_SCRIPT = 'dock-duet-mcp.js';
+function duetMcpConfig(env) {
+	const script = String((env || process.env).DOCK_DUET_MCP || '');
+	if (!script || !path.isAbsolute(script) || path.basename(script) !== DUET_MCP_SCRIPT || !fs.existsSync(script)) return null;
+	return JSON.stringify({ mcpServers: { [DUET_MCP_SERVER]: { command: process.execPath, args: [path.join(__dirname, 'dock-duet-mcp.cjs')], env: { DOCK_DUET_MCP: script } } } });
+}
+function duetArgs(env) {
+	const config = duetMcpConfig(env);
+	if (!config) return [...DUET_ARGS];
+	return ['--tools', 'Read,Grep,Glob', '--allowedTools', `Read,Grep,Glob,mcp__${DUET_MCP_SERVER}`, '--disallowedTools', 'Bash,PowerShell,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,Agent', '--mcp-config', config, '--strict-mcp-config'];
+}
+function toolProfileArgs(msg, env) {
+	const m = isObj(msg) ? msg : {};
+	const duet = /^Duet-/.test(String(m.title || '')) || (isObj(m.options) && m.options.toolProfile === DUET_PROFILE);
+	return duet ? duetArgs(env) : [];
+}
+
+// A Duet turn also runs no hook (user, project or plugin) and loads no CLAUDE.md or auto-memory: only what DOCK sends shapes the reply.
+// claude keeps only the last --settings, so every --settings of the turn is folded into one value with these keys on top. The fold goes
+// into ownFile (the turn's own 0600 account file) when there is one, so a token never moves onto the command line.
+const absoluteDeny = (file) => {
+	const p = path.resolve(file).replace(/\\/g, '/');
+	const drive = /^([A-Za-z]):(\/.*)$/.exec(p);
+	return [`Read(${drive ? `//${drive[1].toLowerCase()}${drive[2]}` : `/${p}`})`];
+};
+const DUET_DENY = Object.freeze([
+	'Read(//**/dock.json)', 'Read(//**/.env)', 'Read(//**/.env.*)', 'Read(//**/secrets.env)',
+	'Read(//**/.credentials.json)', 'Read(//**/.claude.json)', 'Read(//**/.git-credentials)',
+	'Read(~/.ssh/**)', 'Read(~/.config/gh/**)', 'Read(~/.config/coderv2/**)',
+	'Read(//**/*.db)', 'Read(//**/*.sqlite)', 'Read(//proc/**)',
+	...absoluteDeny(path.join(__dirname, 'dock.json')),
+]);
+const DUET_SETTINGS = Object.freeze({ disableAllHooks: true, claudeMdExcludes: ['**/*'], autoMemoryEnabled: false, permissions: Object.freeze({ deny: DUET_DENY }) });
+function duetSettingsArgs(args, msg, ownFile) {
+	if (!toolProfileArgs(msg).length) return args;
+	const out = [], merged = {};
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] !== '--settings' || i + 1 >= args.length) { out.push(args[i]); continue; }
+		const v = String(args[++i]);
+		Object.assign(merged, JSON.parse(v.trim().startsWith('{') ? v : fs.readFileSync(v, 'utf8')));
+	}
+	Object.assign(merged, DUET_SETTINGS);
+	if (ownFile) merged.permissions = { deny: [...DUET_DENY, ...absoluteDeny(ownFile)] };
+	if (ownFile) { fs.writeFileSync(ownFile, JSON.stringify(merged), { mode: 0o600 }); out.push('--settings', ownFile); }
+	else out.push('--settings', JSON.stringify(merged));
+	return out;
+}
+
+function foreignMcpTools(init, msg) {
+	if (!toolProfileArgs(msg).length || !isObj(init)) return [];
+	const tools = (Array.isArray(init.tools) ? init.tools : []).map(String).filter((name) => name.startsWith('mcp__') && !name.startsWith(`mcp__${DUET_MCP_SERVER}__`));
+	const servers = (Array.isArray(init.mcp_servers) ? init.mcp_servers : []).map((server) => String(isObj(server) ? server.name : server)).filter((name) => name !== DUET_MCP_SERVER);
+	return [...tools, ...servers];
+}
+const duetStopText = (foreign) => `Duet stopped: Claude started with MCP tools other than ${DUET_MCP_SERVER} (${foreign.join(', ').slice(0, 200)}).`;
+
 function createAsker(d) {
 	const now = d.now || Date.now;
 	const pending = new Map();
@@ -406,4 +467,4 @@ function createAsker(d) {
 	};
 }
 
-module.exports = { CAPS, MODES, WORDS, EDIT_TOOLS, SHELL_TOOLS, suggestionsOf, ruleKey, createAllowStore, buildAsk, decide, optionArgs, createAsker, editTarget, uuidOf, isShell, rand };
+module.exports = { CAPS, MODES, WORDS, EDIT_TOOLS, SHELL_TOOLS, suggestionsOf, ruleKey, createAllowStore, buildAsk, decide, optionArgs, DUET_ARGS, DUET_SETTINGS, duetMcpConfig, foreignMcpTools, duetStopText, toolProfileArgs, duetSettingsArgs, createAsker, editTarget, uuidOf, isShell, rand };

@@ -660,6 +660,12 @@ function turnCore(msg, cfg, opts) {
 		if (o.type === "system" && o.subtype === "init") {
 			learn(o.session_id);
 			if (typeof o.model === "string" && o.model) state.model = o.model;
+			const foreign = interact.foreignMcpTools(o, msg);
+			if (foreign.length) {
+				log(`duet turn stopped: claude started with foreign MCP tools ${JSON.stringify(foreign).slice(0, 200)}`);
+				state.pending.push({ role: "assistant", text: out(interact.duetStopText(foreign)), at: new Date().toISOString() });
+				if (child) killTree(child);
+			}
 			if (opts.gm && !gmInitOk(o)) {
 				state.gmRefused = true;
 				log(`gm turn stopped: claude started with tools ${JSON.stringify(o.tools).slice(0, 200)} and MCP ${JSON.stringify(o.mcp_servers || []).slice(0, 200)}`);
@@ -937,13 +943,14 @@ async function runLegacy(msg, cfg, opts, claude) {
 	if (mode) args.push("--permission-mode", mode);
 	if (opts.maxTurns) args.push("--max-turns", String(opts.maxTurns));
 	args.push(...chosen.args);
+	args.push(...interact.toolProfileArgs(msg));
 	if (opts.appendSystemPrompt) args.push("--append-system-prompt", opts.appendSystemPrompt);
 	if (opts.settingsFile) args.push("--settings", opts.settingsFile);
 	args.push(...opts.extraArgs);
 
 	const env = childEnv({ ...opts, agent: msg.agent });
 	let stderrTail = "", timedOut = false, spawnError = null;
-	child = spawn(claude.cmd, args, { cwd: opts.cwd, env, shell: false, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+	child = spawn(claude.cmd, interact.duetSettingsArgs(args, msg, opts.settingsFile), { cwd: opts.cwd, env, shell: false, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 	core.setChild(child);
 	const untrack = track(child);
 	child.on("error", (e) => { spawnError = e; });

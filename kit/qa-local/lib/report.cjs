@@ -118,11 +118,15 @@ function summaryMd(r) {
 	lines.push(`**${r.key}**: TEST local round 1, status **${v.prediction}** (prediction, rule ${v.rule}). No Jira label, no transition, no Confluence row.`);
 	lines.push(`- ${["Passed", "Passed with Note", "Failed", "Blocked"].map(part).join(", ")}.`);
 	for (const x of v.reasons) lines.push(`- ${x}`);
+	if (r.heals && r.heals.length) lines.push(`- Auto-heal: ${r.heals.map((h) => `${h.tc} ${h.service} ${h.ok ? "restarted" : "did not come back"}`).join("; ")}.`);
 	lines.push(`- Rule: ${v.ruleText} Source: ${v.rulesSource}.`);
 	const vids = r.tcs.filter((t) => t.video).map((t) => t.video);
 	lines.push(`- Evidence: ${vids.length ? vids.join(", ") : "no video"}.`);
 	lines.push(`- Stack: ${["be", "fe"].map((p) => { const s = r.stack[p] || {}; return `${p} ${cell(s.dir)} ${cell(s.branch)}@${cell(s.commit)} ${cell(s.url)}`; }).join("; ")}. Stopped: ${r.stack.stopped.length ? r.stack.stopped.join("; ") : "nothing started by this run"}.`);
+	if (r.sandbox) lines.push(`- Sandbox: slot ${r.sandbox.slot}, database ${cell(r.sandbox.database)}, Redis ${r.sandbox.redisPort ? `127.0.0.1:${r.sandbox.redisPort}` : "shared"}${r.sandbox.shared.length ? `; shared: ${r.sandbox.shared.join("; ")}` : ""}.`);
 	if (r.infraError) lines.push(`- Run error: ${cell(r.infraError).slice(0, 500)}`);
+	const warn = (r.steward && r.steward.warnings) || [];
+	if (warn.length) lines.push("", "## QA steward", "", "Checked before the run; the run was not blocked.", "", ...warn.map((w) => `- ${w}`));
 	lines.push("", "## Test cases", "", "| TC ID | AC Ref | Test Scenario | Status | Finding | Severity | Actual Result | Notes | Evidence |", "|---|---|---|---|---|---|---|---|---|");
 	for (const t of r.tcs) {
 		const actual = t.qaStatus === "Passed" ? "As expected" : cell((t.error || "").split("\n")[0]).slice(0, 200);
@@ -137,7 +141,7 @@ function summaryMd(r) {
 
 function write(runDir, results) {
 	const durationSec = Math.round((Date.parse(results.finishedAt) - Date.parse(results.startedAt)) / 1000) || 0;
-	results.tickets = [{ ticket: results.key, action: "TEST", round: 1, ticketStatus: results.verdict.prediction, counts: results.counts, flaky: 0, transition: "SKIP", reason: results.verdict.reasons.join("; ").slice(0, 1000), durationSec }];
+	results.tickets = [{ ticket: results.key, action: "TEST", round: 1, ticketStatus: results.verdict.prediction, counts: results.counts, flaky: results.tcs.filter((t) => t.flaky).length, transition: "SKIP", reason: results.verdict.reasons.join("; ").slice(0, 1000), durationSec }];
 	results.verdictIn = results.tcs.map((t) => (t.qaStatus === "Failed" ? { tc: t.id, status: t.qaStatus, finding: t.finding, severity: t.severity } : { tc: t.id, status: t.qaStatus }));
 	fs.writeFileSync(path.join(runDir, "results.json"), JSON.stringify(results, null, 2) + "\n");
 	fs.writeFileSync(path.join(runDir, "summary.md"), summaryMd(results));

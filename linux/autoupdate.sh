@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One pass of the workspace auto-update, run every AUTOUPDATE_EVERY_SECS by the updater service.
-# Pulls claude-config and DOCK when their branch moved; the bridge and DOCK restart only while no chat turn runs.
+# Pulls claude-config and DOCK when their branch moved; the bridge restarts only while no chat turn runs.
+# DOCK restarts at once: turns run under the bridge, which retries and queues what DOCK misses while it is down.
 # Usage: autoupdate.sh [--dry-run]   --dry-run prints what the pass would do and changes nothing but git fetch
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
@@ -56,8 +57,7 @@ au_pass() {
   elif [ -f "$CCFG_CLAUDE_DIR/kit/qa-skill-sync.sh" ]; then timeout 600 bash "$CCFG_CLAUDE_DIR/kit/qa-skill-sync.sh" --daily || say WARN "qa-skill-sync failed"; fi
 
   if dock_stale; then
-    if turn_running; then say INFO "DOCK update waits: a chat turn is running"
-    elif [ "$AU_DRY" = 1 ]; then say DRY "would pull, build and restart DOCK"
+    if [ "$AU_DRY" = 1 ]; then say DRY "would pull, build and restart DOCK"
     else
       say INFO "DOCK moved, updating"
       bash "$CCFG_LINUX_DIR/personalize.sh" --stdout --only=dock

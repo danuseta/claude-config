@@ -52,6 +52,7 @@ async function runInteractiveTurn(msg, cfg, opts, d) {
 	if (mode) args.push('--permission-mode', mode);
 	if (opts.maxTurns) args.push('--max-turns', String(opts.maxTurns));
 	args.push(...chosen.args);
+	args.push(...interact.toolProfileArgs(msg));
 	if (att.files.length && att.dir) args.push('--add-dir', att.dir);
 	if (opts.appendSystemPrompt) args.push('--append-system-prompt', opts.appendSystemPrompt);
 	if (opts.settingsFile) args.push('--settings', opts.settingsFile);
@@ -63,7 +64,7 @@ async function runInteractiveTurn(msg, cfg, opts, d) {
 	let stderrTail = '', timedOut = false, spawnError = null, closedByServer = false, stopped = false, afterResult = false, ended = false, stdinOpen = true, exited = false;
 	const initId = `init-${interact.rand()}`;
 	let initEvent = null, initResponse = null, resultEvent = null;
-	const child = spawn(claude.cmd, args, { cwd: opts.cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+	const child = spawn(claude.cmd, interact.duetSettingsArgs(args, msg, opts.settingsFile), { cwd: opts.cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 	core.setChild(child);
 	const untrack = d.track(child);
 	child.on('error', (e) => { spawnError = e; });
@@ -219,6 +220,13 @@ async function runInteractiveTurn(msg, cfg, opts, d) {
 			onTurnStart();
 			initEvent = o;
 			d.noteInit(o);
+			const foreign = interact.foreignMcpTools(o, msg);
+			if (foreign.length) {
+				log(`duet turn stopped: claude started with foreign MCP tools ${JSON.stringify(foreign).slice(0, 200)}`);
+				core.state.pending.push({ role: 'assistant', text: core.out(interact.duetStopText(foreign)), at: new Date().toISOString() });
+				core.post({ done: false, error: null }).catch(() => {});
+				d.killTree(child);
+			}
 			log(`turn model: ${String(o.model || 'unknown').slice(0, 60)}`);
 		}
 		core.onEvent(o);

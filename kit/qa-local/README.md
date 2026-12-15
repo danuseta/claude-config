@@ -135,6 +135,35 @@ What it does:
 
 At most `QA_LOCAL_MAX_RUNS` runs at a time (default 1, because backends on one workspace share Redis db 0 and take each other's queue jobs; each run has its own slot `.run.lock.<n>` with ports 50 apart). Sessions still prepare test cases in parallel and wait for the slot. A run of a ticket that already has one, a run on a worktree another run is using, or one past the limit stops with exit 5; wait and run it again.
 
+## Sandbox slots
+
+DOCK's Conductor sets `QA_SANDBOX_SLOT=<n>` (1 to 9) in the command's environment when it hands out a QA slot. Without it the run behaves as above. With it the run gets its own sandbox, so runs in different slots do not take each other's BullMQ jobs or write into the same MongoDB database:
+
+| Part | Slot `n` |
+|---|---|
+| Backend and frontend ports | the first free port from 3200 + 10·n and from 5300 + 10·n, within those 10 ports |
+| MongoDB database | `<MONGO_CONN_DBNAME>_qa_s<n>` (for example `qonflo_qa_s1`), passed to the backend as `MONGO_CONN_DBNAME`; same server as the backend `.env` |
+| Redis | its own `redis-server` on 127.0.0.1, port 6379 + 10·n, no persistence, data in `<run folder>/redis`, passed as `REDIS_HOST`, `REDIS_PORT` and an empty `REDIS_PASSWORD`; stopped with the stack |
+| Lock | `~/qa-local/.run.lock.s<n>` instead of `.run.lock.<n>`; `QA_LOCAL_MAX_RUNS` does not apply |
+
+The backend reads only `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD` (no db index, no key prefix), so a separate Redis server is the only way to keep its queues apart. `redis-server` is looked up on `PATH`, or set `QA_SANDBOX_REDIS_SERVER` to its path. When `redis-server` or `mongosh` is missing, the run says which part it shares with the workspace sidecars, still takes its slot lock, and runs alone: it waits while any other run is active, and every other run waits for it.
+
+Runs in different slots go on together. Two runs of one ticket, two runs on the same worktree, and two runs in the same slot still stop with exit 5. `--triage-stop` with a slot takes only that slot's lock. `--no-stack` with a slot takes only the slot lock, because the stack it tests was not started here.
+
+Data in the sandbox database comes from the kit's only seed step:
+
+1. The first run in a slot copies every collection and its indexes from the backend's own database into `<db>_qa_s<n>` through `mongosh` (`logs/sandbox-seed.log`). Later runs keep the copy; `QA_SANDBOX_RESET=1` copies it again. The copy writes only into a database whose name ends in `_qa_s<n>`, never into the source.
+2. `login-state.cjs`'s subscription seed runs on the sandbox database for `local@test.com` and `local2@test.com`: one zero-amount ACTIVE subscription when the group has none.
+
+Nothing else is seeded. Data the specs need (agents, ids that differ from slugs) comes from the copy of the dev database or is built by the tests themselves through the UI. `results.json` holds `sandbox: { slot, database, redisPort, shared, copy, seeded }` and `summary.md` a `Sandbox:` line.
+
+## QA steward
+
+Before the stack starts, the command checks `~/qa-local/tests/<KEY>/` and writes what it finds to `results.json` (`steward`) and to a "QA steward" section of `summary.md`. It only warns; the run goes on.
+
+- TC ids from `ac.json`, `TC.md` (first cell of a table row or a heading) and `plan/plan.json` (every `tc` field) against the TC ids at the start of the spec titles: a TC listed somewhere without a spec, a spec whose TC is not in `ac.json`, and a TC in `TC.md` or the plan that `ac.json` (the list the runner judges) leaves out.
+- Test code that names a worktree folder (`wt-<n>-be`, `wt-${KEY}-fe`, ...) that does not exist under `~/projects`, with `${...}` read as the ticket number. QRD-1689's helpers defaulted to `~/projects/wt-<key>-be`. Specs get the run's worktrees as `process.env.QA_BE_DIR` and `QA_FE_DIR` (empty with `--no-stack`).
+
 `--smoke` marks a trial run made while the specs are still being written: `progress.json` and `results.json` carry `smoke: true`, and DOCK takes no verdict and sends no fix from it.
 
 ## Run folder
