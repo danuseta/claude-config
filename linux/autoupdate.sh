@@ -29,13 +29,12 @@ kit_newer_than_bridge() {
   [ -n "$(find "$CCFG_CLAUDE_DIR/kit" -maxdepth 1 -name '*.cjs' -newermt "@$(($(date +%s) - age))" 2>/dev/null | head -n 1)" ]
 }
 
-# True when origin has commits the checkout lacks and a fast-forward can take them.
+# True when origin has commits the checkout lacks; local commits on top do not stop the update.
 behind() {
-  local head up
+  local n
   timeout 60 git -C "$1" fetch -q origin 2>/dev/null || { say WARN "git fetch failed in $1"; return 1; }
-  head=$(git -C "$1" rev-parse HEAD 2>/dev/null) || return 1
-  up=$(git -C "$1" rev-parse '@{u}' 2>/dev/null) || return 1
-  [ "$head" != "$up" ] && git -C "$1" merge-base --is-ancestor "$head" "$up"
+  n=$(git -C "$1" rev-list --count 'HEAD..@{u}' 2>/dev/null) || return 1
+  [ "${n:-0}" -gt 0 ]
 }
 
 dock_stale() {
