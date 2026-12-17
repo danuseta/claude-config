@@ -38,6 +38,17 @@ test('path guard: a worker writes inside a ticket worktree only, never the prote
   assert.match(g.check('path', ['@wt'], { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts' } }), /outside/, 'a relative path resolves against the cwd, the workspace root');
 });
 
+test('path guard: @assets (~/dev-assets) is a read root only, for design bundles', () => {
+  for (const [g, home] of [[winGuard(), 'C:/Users/danus'], [linuxGuard(), '/home/coder']]) {
+    const frame = `${home}/dev-assets/org-chat/design/screens/html/s1-c12d-wf.html`;
+    assert.equal(g.check('path', ['--read', '@wt', '@evidence', '@assets'], read(frame)), null);
+    assert.match(g.check('path', ['--read', '@wt', '@evidence'], read(frame)) || '', /outside/);
+    assert.match(g.check('path', ['@wt'], write(frame)) || '', /outside|may not|only/);
+    assert.equal(g.check('bash', ['@wt', '@evidence', '@assets'], bash(`cat ${home}/dev-assets/org-chat/design/README.md`)), null);
+    assert.match(g.check('path', ['--read', '@assets'], read(`${home}/dev-assets/../.ssh/id_rsa`)) || '', /outside|secret/);
+  }
+});
+
 test('path guard --read: under the roots, never a secret file', () => {
   const g = linuxGuard();
   assert.equal(g.check('path', ['--read', '@root', '@config'], read('/home/coder/projects/ms-admin-worker-backend/src/a.ts')), null);

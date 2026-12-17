@@ -32,7 +32,7 @@
 //                                          any other session passes untouched. Wired globally from settings.base.json
 // Every mode: in a DOCK turn with a lessons file, Edit/Write/NotebookEdit and git commit are refused until the agent's own transcript
 // shows a read of that file (kit/lessons-gate.cjs).
-// Roots: @wt (every <root>/wt-* worktree), @root, @evidence, @board (<evidence>/blackboard), @lessons (<evidence>/lessons and <kit>/lessons, where DOCK writes the agents' lessons files), @shots (<root>/<MMDD> screenshot folders),
+// Roots: @wt (every <root>/wt-* worktree), @root, @evidence, @board (<evidence>/blackboard), @assets (~/dev-assets, design bundles; only ever a read root), @lessons (<evidence>/lessons and <kit>/lessons, where DOCK writes the agents' lessons files), @shots (<root>/<MMDD> screenshot folders),
 // @config (only kit/, skills/, agents/ and rules/ of the config dir), @video (<root>/../qonflo-out/<MMDD>/<KEY>, a ticket's demo
 // video folder), @skill (the demo-video skill: <root>/.claude/skills/demo-video or <config>/skills/demo-video). Values come from paths.cjs.
 // Answers like guard.cjs: a deny JSON on stdout, nothing when allowed. A guard that cannot read its input denies.
@@ -83,7 +83,7 @@ function createSousGuard({ platform = process.platform, paths = resolvePaths(), 
 		return win ? s.toLowerCase() : s;
 	};
 	const root = norm(paths.root);
-	const named = { "@root": root, "@evidence": norm(paths.evidence), "@board": norm(`${paths.evidence}/blackboard`) };
+	const named = { "@root": root, "@evidence": norm(paths.evidence), "@board": norm(`${paths.evidence}/blackboard`), "@assets": norm(process.env.DOCK_DEV_ASSETS_DIR || `${path.posix.dirname(fwd(paths.configDir))}/dev-assets`) };
 	const lessonRoots = [...new Set([norm(`${paths.evidence}/lessons`), norm(`${paths.kitDir}/lessons`)])];
 	const configRoots = [...new Set([norm(paths.kitDir), ...CONFIG_READ.map((d) => norm(`${paths.configDir}/${d}`))])];
 	const board = named["@board"];

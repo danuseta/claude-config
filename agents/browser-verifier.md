@@ -8,7 +8,7 @@ hooks:
     - matcher: "Read|Grep|Glob"
       hooks:
         - type: command
-          command: '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/kit/bin/kit-node" sous-guard.cjs path --read @wt @evidence @shots || exit 2'
+          command: '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/kit/bin/kit-node" sous-guard.cjs path --read @wt @evidence @shots @assets || exit 2'
     - matcher: "Edit|Write|NotebookEdit"
       hooks:
         - type: command
@@ -16,7 +16,7 @@ hooks:
     - matcher: "Bash"
       hooks:
         - type: command
-          command: '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/kit/bin/kit-node" sous-guard.cjs browser @wt @evidence @shots || exit 2'
+          command: '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/kit/bin/kit-node" sous-guard.cjs browser @wt @evidence @shots @assets || exit 2'
 ---
 
 Lessons first: before your first step, read the file on the `Pelajaran:` line of your prompt; it carries every lesson for this agent (also kept in `kit/lessons/agents/browser-verifier.md`). In a DOCK turn the guard refuses Edit, Write and git commit until you have read it.

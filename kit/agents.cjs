@@ -25,7 +25,7 @@ const WRITE = "Edit|Write|NotebookEdit";
 const PROFILES = {
 	read: { write: false, hooks: [[READ, "path --read @wt @evidence"], ["Bash", "bash @wt @evidence"]] },
 	worktree: { write: true, hooks: [[READ, "path --read @wt @evidence"], [WRITE, "path @wt"], ["Bash", "bash @wt @evidence"]] },
-	browser: { write: true, hooks: [[READ, "path --read @wt @evidence @shots"], [WRITE, "path @evidence"], ["Bash", "browser @wt @evidence @shots"]] },
+	browser: { write: true, hooks: [[READ, "path --read @wt @evidence @shots @assets"], [WRITE, "path @evidence"], ["Bash", "browser @wt @evidence @shots @assets"]] },
 	board: { write: true, hooks: [[READ, "path --read @wt @evidence @board"], [WRITE, "path @board"], ["Bash", "bash @wt @evidence @board"]] },
 };
 const BASE_TOOLS = new Set(["Read", "Grep", "Glob", "Bash", "Skill", "TodoWrite"]);
